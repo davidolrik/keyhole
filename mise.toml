@@ -42,11 +42,11 @@ description = "👀 Preview doc site"
 depends = "docs:build"
 run = ["npm run docs:preview"]
 
-[tasks."docs:publish"]
+[tasks."publish:docs"]
 description = "📦 Publish to go.olrik.dev/keyhole"
 depends = "docs:build"
 run = ["rsync -avO --no-perms --delete ./docs/.vitepress/dist/ {{ env.DOCUMENTATION_HOST }}:{{ env.DOCUMENTATION_PATH }}"]
 
-[tasks."github:publish"]
+[tasks."publish:github"]
 description = "📦 Publish to GitHub"
 run = ["git push", "git push --tags"]
