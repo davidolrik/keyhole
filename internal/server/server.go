@@ -7,6 +7,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
 	"net"
@@ -304,13 +305,23 @@ func (s *Server) sessionHandler(sess ssh.Session, handler *command.Handler) {
 	username := sess.User()
 	remote := sess.RemoteAddr().String()
 
-	// All output — including errors — is written to sess (stdout) rather than
-	// sess.Stderr(). With a PTY allocated, stdout goes through the PTY master
-	// which applies CRLF conversion, keeping the cursor at column 0 after each
-	// line. sess.Stderr() is a plain SSH extended-data channel that bypasses
-	// CRLF conversion, causing subsequent output to appear indented.
+	// Route error output to stderr for non-interactive sessions so that shell
+	// command substitution like `SECRET=$(ssh host get path)` captures only the
+	// secret value (or nothing, on failure) and error messages reach the user's
+	// terminal via stderr.
+	//
+	// With a PTY allocated, stdout goes through the PTY master which applies
+	// CRLF conversion, keeping the cursor at column 0 after each line.
+	// sess.Stderr() is a plain SSH extended-data channel that bypasses CRLF
+	// conversion, causing subsequent output to appear indented — so for PTY
+	// sessions errors stay on stdout.
+	_, _, hasPTY := sess.Pty()
+	var errorOut io.Writer = sess.Stderr()
+	if hasPTY {
+		errorOut = sess
+	}
 	errorf := func(format string, args ...any) {
-		fmt.Fprintf(sess, "error: "+format+"\n", args...)
+		fmt.Fprintf(errorOut, "error: "+format+"\n", args...)
 	}
 
 	// Reject usernames with path-unsafe characters to prevent directory

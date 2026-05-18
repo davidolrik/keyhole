@@ -200,6 +200,40 @@ func sshRun(t *testing.T, addr string, cfg *gossh.ClientConfig, ag agent.Extende
 	return sshRunWithStdin(t, addr, cfg, ag, command, "")
 }
 
+// sshRunSplit runs a command over SSH and returns stdout and stderr separately.
+// No PTY is requested, matching the typical non-interactive shell invocation
+// (e.g. SECRET=$(ssh host get path)).
+func sshRunSplit(t *testing.T, addr string, cfg *gossh.ClientConfig, ag agent.ExtendedAgent, command string) (string, string, error) {
+	t.Helper()
+	conn, err := gossh.Dial("tcp", addr, cfg)
+	if err != nil {
+		return "", "", fmt.Errorf("dial: %w", err)
+	}
+	defer conn.Close()
+
+	sess, err := conn.NewSession()
+	if err != nil {
+		return "", "", fmt.Errorf("new session: %w", err)
+	}
+	defer sess.Close()
+
+	if ag != nil {
+		if err := agent.ForwardToAgent(conn, ag); err != nil {
+			return "", "", fmt.Errorf("ForwardToAgent: %w", err)
+		}
+		if err := agent.RequestAgentForwarding(sess); err != nil {
+			return "", "", fmt.Errorf("RequestAgentForwarding: %w", err)
+		}
+	}
+
+	var stdout, stderr syncBuffer
+	sess.Stdout = &stdout
+	sess.Stderr = &stderr
+
+	runErr := sess.Run(command)
+	return stdout.String(), stderr.String(), runErr
+}
+
 func TestSetAndGet(t *testing.T) {
 	addr, _, alice := testServerSetup(t)
 
@@ -250,6 +284,25 @@ func TestGetNonExistent(t *testing.T) {
 	_, err := sshRun(t, addr, alice.cfg, alice.ag, "get nonexistent/secret")
 	if err == nil {
 		t.Error("expected error getting nonexistent secret")
+	}
+}
+
+// TestGetNonExistentErrorOnStderrNoPTY verifies that when no PTY is allocated
+// (the typical case for `SECRET=$(ssh host get path)`), error messages go to
+// stderr so that command substitution captures only the secret value — or
+// nothing, if the secret doesn't exist.
+func TestGetNonExistentErrorOnStderrNoPTY(t *testing.T) {
+	addr, _, alice := testServerSetup(t)
+
+	stdout, stderr, err := sshRunSplit(t, addr, alice.cfg, alice.ag, "get nonexistent/secret")
+	if err == nil {
+		t.Fatal("expected error getting nonexistent secret")
+	}
+	if stdout != "" {
+		t.Errorf("stdout = %q, want empty (so $(ssh ...) captures nothing)", stdout)
+	}
+	if !strings.Contains(stderr, "error:") {
+		t.Errorf("stderr = %q, want it to contain %q", stderr, "error:")
 	}
 }
 
