@@ -1539,3 +1539,36 @@ func TestRotateRecoversPreCommitCrash(t *testing.T) {
 		t.Error("staging dir should be cleaned up")
 	}
 }
+
+// countingAgent wraps an agent and counts Sign calls, to pin down how many
+// agent round-trips (and potential confirmation prompts) an operation costs.
+type countingAgent struct {
+	agent.ExtendedAgent
+	signs int
+}
+
+func (c *countingAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
+	c.signs++
+	return c.ExtendedAgent.Sign(key, data)
+}
+
+func TestVaultKeySignsOnce(t *testing.T) {
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+	ag, pubKey := newTestAgent(t)
+	counter := &countingAgent{ExtendedAgent: ag}
+
+	mgr := vault.NewManager(store, []byte("server-secret"))
+	if err := mgr.Create("tv", "alice", ag, pubKey); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// Unwrapping the vault key must cost one signature; the
+	// timing-equalization legacy pass reuses it.
+	if _, err := mgr.VaultKey("tv", "alice", counter, pubKey); err != nil {
+		t.Fatalf("VaultKey: %v", err)
+	}
+	if counter.signs != 1 {
+		t.Errorf("VaultKey signs = %d, want 1", counter.signs)
+	}
+}

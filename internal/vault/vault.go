@@ -164,41 +164,44 @@ func (m *Manager) VaultKey(name, username string, ag agent.ExtendedAgent, pubKey
 		return nil, fmt.Errorf("read vault key: %w", err)
 	}
 
-	wrappingKey, err := m.deriveWrappingKey(username, name, ag, pubKey)
+	// The signed challenge does not depend on the HKDF salt, so a single
+	// agent signature serves the salted derivation, the legacy fallback,
+	// and the re-wrap. This keeps agent round-trips (and any per-request
+	// confirmation prompts) to one per operation.
+	sigBlob, err := m.signWrappingChallenge(username, name, ag, pubKey)
 	if err != nil {
 		return nil, fmt.Errorf("derive wrapping key: %w", err)
 	}
+	defer crypto.Zeroize(sigBlob)
+
+	wrappingKey, err := deriveWrappingKeyFromSignature(sigBlob, m.serverSecret)
+	if err != nil {
+		return nil, fmt.Errorf("derive wrapping key: %w", err)
+	}
+	defer crypto.Zeroize(wrappingKey)
+	legacyKey, err := deriveWrappingKeyFromSignature(sigBlob, nil)
+	if err != nil {
+		return nil, fmt.Errorf("derive wrapping key: %w", err)
+	}
+	defer crypto.Zeroize(legacyKey)
 
 	vaultKey, err := crypto.DecryptWithKey(wrappingKey, wrappedKey)
 	if err == nil {
 		// Perform equivalent work to the legacy fallback path below so that
 		// both paths take similar time, preventing timing side-channels that
 		// reveal which wrapping key derivation scheme was used.
-		dummyLegacyKey, _ := m.deriveWrappingKeyLegacy(username, name, ag, pubKey)
-		if dummyLegacyKey != nil {
-			crypto.DecryptWithKey(dummyLegacyKey, wrappedKey)
-			crypto.Zeroize(dummyLegacyKey)
-		}
-		crypto.Zeroize(wrappingKey)
+		crypto.DecryptWithKey(legacyKey, wrappedKey)
 		return vaultKey, nil
 	}
 
 	// Fall back to legacy (nil-salt) wrapping key
-	legacyKey, keyErr := m.deriveWrappingKeyLegacy(username, name, ag, pubKey)
-	if keyErr != nil {
-		crypto.Zeroize(wrappingKey)
-		return nil, fmt.Errorf("unwrap vault key: %w", err)
-	}
 	vaultKey, legacyErr := crypto.DecryptWithKey(legacyKey, wrappedKey)
-	crypto.Zeroize(legacyKey)
 	if legacyErr != nil {
-		crypto.Zeroize(wrappingKey)
 		return nil, fmt.Errorf("unwrap vault key: %w", err)
 	}
 
 	// Re-wrap with salted wrapping key
 	newWrapped, encErr := crypto.EncryptWithKey(wrappingKey, vaultKey)
-	crypto.Zeroize(wrappingKey)
 	if encErr == nil {
 		if writeErr := m.store.WriteVaultKey(name, username, newWrapped); writeErr != nil {
 			log.Printf("warning: failed to re-wrap vault key for %s in vault %s: %v", username, name, writeErr)
@@ -789,12 +792,20 @@ func (m *Manager) deriveWrappingKey(username, vaultName string, ag agent.Extende
 	return m.deriveWrappingKeyWithSalt(username, vaultName, ag, pubKey, m.serverSecret)
 }
 
-// deriveWrappingKeyLegacy derives the wrapping key with nil HKDF salt (legacy).
-func (m *Manager) deriveWrappingKeyLegacy(username, vaultName string, ag agent.ExtendedAgent, pubKey ssh.PublicKey) ([]byte, error) {
-	return m.deriveWrappingKeyWithSalt(username, vaultName, ag, pubKey, nil)
+func (m *Manager) deriveWrappingKeyWithSalt(username, vaultName string, ag agent.ExtendedAgent, pubKey ssh.PublicKey, salt []byte) ([]byte, error) {
+	sigBlob, err := m.signWrappingChallenge(username, vaultName, ag, pubKey)
+	if err != nil {
+		return nil, err
+	}
+	defer crypto.Zeroize(sigBlob)
+	return deriveWrappingKeyFromSignature(sigBlob, salt)
 }
 
-func (m *Manager) deriveWrappingKeyWithSalt(username, vaultName string, ag agent.ExtendedAgent, pubKey ssh.PublicKey, salt []byte) ([]byte, error) {
+// signWrappingChallenge has the agent sign the deterministic vault-key
+// wrapping challenge and returns the signature blob. The challenge does not
+// depend on the HKDF salt, so one signature serves both the salted and the
+// legacy wrapping-key derivations.
+func (m *Manager) signWrappingChallenge(username, vaultName string, ag agent.ExtendedAgent, pubKey ssh.PublicKey) ([]byte, error) {
 	path := "__vault_key__/" + vaultName
 	challenge := crypto.BuildChallenge(m.serverSecret, username, path)
 
@@ -802,9 +813,13 @@ func (m *Manager) deriveWrappingKeyWithSalt(username, vaultName string, ag agent
 	if err != nil {
 		return nil, fmt.Errorf("agent sign: %w", err)
 	}
-	defer crypto.Zeroize(sig.Blob)
+	return sig.Blob, nil
+}
 
-	reader := hkdf.New(sha256.New, sig.Blob, salt, []byte(wrappingHKDFInfo))
+// deriveWrappingKeyFromSignature runs a signature blob through HKDF-SHA256
+// with the given salt to produce an AES-256 wrapping key.
+func deriveWrappingKeyFromSignature(sigBlob, salt []byte) ([]byte, error) {
+	reader := hkdf.New(sha256.New, sigBlob, salt, []byte(wrappingHKDFInfo))
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(reader, key); err != nil {
 		return nil, fmt.Errorf("hkdf: %w", err)

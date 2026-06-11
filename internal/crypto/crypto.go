@@ -58,36 +58,48 @@ func (e *Encryptor) Decrypt(ag agent.ExtendedAgent, pubKey ssh.PublicKey, server
 // salted key and calls writeback to persist the upgrade. The writeback is
 // best-effort — failure is not propagated.
 func (e *Encryptor) DecryptAndUpgrade(ag agent.ExtendedAgent, pubKey ssh.PublicKey, serverSecret []byte, username, path string, ciphertext []byte, writeback func([]byte) error) ([]byte, error) {
+	// The signed challenge does not depend on the HKDF salt, so a single
+	// agent signature serves the salted derivation, the legacy fallback,
+	// and the upgrade re-encryption. This keeps agent round-trips (and any
+	// per-request confirmation prompts) to one per operation.
+	sigBlob, err := e.signChallenge(ag, pubKey, serverSecret, username, path)
+	if err != nil {
+		return nil, fmt.Errorf("derive key: %w", err)
+	}
+	defer Zeroize(sigBlob)
+
+	saltedKey, err := deriveKeyFromSignature(sigBlob, serverSecret)
+	if err != nil {
+		return nil, fmt.Errorf("derive key: %w", err)
+	}
+	defer Zeroize(saltedKey)
+	legacyKey, err := deriveKeyFromSignature(sigBlob, nil)
+	if err != nil {
+		return nil, fmt.Errorf("derive key: %w", err)
+	}
+	defer Zeroize(legacyKey)
+
 	// Try salted derivation first
-	plaintext, err := e.Decrypt(ag, pubKey, serverSecret, username, path, ciphertext)
+	plaintext, err := DecryptWithKey(saltedKey, ciphertext)
 	if err == nil {
 		// Perform equivalent work to the legacy fallback path below so that
 		// both paths take similar time, preventing timing side-channels that
 		// reveal which key derivation scheme was used.
-		dummyKey, _ := e.deriveKeyWithSalt(ag, pubKey, serverSecret, username, path, nil)
-		if dummyKey != nil {
-			DecryptWithKey(dummyKey, ciphertext)
-			Zeroize(dummyKey)
-		}
+		DecryptWithKey(legacyKey, ciphertext)
 		return plaintext, nil
 	}
 
-	// Fall back to nil-salt (legacy) derivation. Always attempt both paths
-	// and return a generic error to avoid leaking whether the ciphertext
-	// was encrypted with salted or legacy key derivation.
-	legacyKey, keyErr := e.deriveKeyWithSalt(ag, pubKey, serverSecret, username, path, nil)
-	if keyErr != nil {
-		return nil, fmt.Errorf("decrypt: %w", err)
-	}
+	// Fall back to nil-salt (legacy) derivation. Return a generic error to
+	// avoid leaking whether the ciphertext was encrypted with salted or
+	// legacy key derivation.
 	plaintext, legacyErr := DecryptWithKey(legacyKey, ciphertext)
-	Zeroize(legacyKey)
 	if legacyErr != nil {
 		return nil, fmt.Errorf("decrypt: %w", err)
 	}
 
-	// Re-encrypt with salted key and write back
+	// Re-encrypt with the salted key and write back
 	if writeback != nil {
-		newCiphertext, encErr := e.Encrypt(ag, pubKey, serverSecret, username, path, plaintext)
+		newCiphertext, encErr := EncryptWithKey(saltedKey, plaintext)
 		if encErr == nil {
 			writeback(newCiphertext)
 		}
@@ -105,15 +117,31 @@ func (e *Encryptor) deriveKey(ag agent.ExtendedAgent, pubKey ssh.PublicKey, serv
 // deterministic challenge, then running the signature through HKDF-SHA256
 // with the given salt.
 func (e *Encryptor) deriveKeyWithSalt(ag agent.ExtendedAgent, pubKey ssh.PublicKey, serverSecret []byte, username, path string, salt []byte) ([]byte, error) {
-	challenge := BuildChallenge(serverSecret, username, path)
+	sigBlob, err := e.signChallenge(ag, pubKey, serverSecret, username, path)
+	if err != nil {
+		return nil, err
+	}
+	defer Zeroize(sigBlob)
+	return deriveKeyFromSignature(sigBlob, salt)
+}
 
+// signChallenge has the agent sign the deterministic challenge for
+// (username, path) and returns the signature blob. The challenge does not
+// depend on the HKDF salt, so one signature serves both the salted and the
+// legacy key derivations.
+func (e *Encryptor) signChallenge(ag agent.ExtendedAgent, pubKey ssh.PublicKey, serverSecret []byte, username, path string) ([]byte, error) {
+	challenge := BuildChallenge(serverSecret, username, path)
 	sig, err := ag.Sign(pubKey, challenge)
 	if err != nil {
 		return nil, fmt.Errorf("agent sign: %w", err)
 	}
-	defer Zeroize(sig.Blob)
+	return sig.Blob, nil
+}
 
-	reader := hkdf.New(sha256.New, sig.Blob, salt, []byte(hkdfInfo))
+// deriveKeyFromSignature runs a signature blob through HKDF-SHA256 with the
+// given salt to produce an AES-256 key.
+func deriveKeyFromSignature(sigBlob, salt []byte) ([]byte, error) {
+	reader := hkdf.New(sha256.New, sigBlob, salt, []byte(hkdfInfo))
 	key := make([]byte, keySize)
 	if _, err := io.ReadFull(reader, key); err != nil {
 		return nil, fmt.Errorf("hkdf: %w", err)

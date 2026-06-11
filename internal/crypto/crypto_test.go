@@ -225,3 +225,65 @@ func TestDecryptTruncatedData(t *testing.T) {
 		t.Error("expected error for truncated ciphertext")
 	}
 }
+
+// countingAgent wraps an agent and counts Sign calls, to pin down how many
+// agent round-trips (and potential confirmation prompts) an operation costs.
+type countingAgent struct {
+	agent.ExtendedAgent
+	signs int
+}
+
+func (c *countingAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
+	c.signs++
+	return c.ExtendedAgent.Sign(key, data)
+}
+
+func TestDecryptAndUpgradeSignsOnce(t *testing.T) {
+	ag, pubKey := newTestAgent(t)
+	counter := &countingAgent{ExtendedAgent: ag}
+	serverSecret := []byte("test-server-secret")
+	plaintext := []byte("my secret")
+	enc := crypto.NewEncryptor()
+
+	ciphertext, err := enc.Encrypt(counter, pubKey, serverSecret, "alice", "account/x", plaintext)
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	if counter.signs != 1 {
+		t.Errorf("Encrypt signs = %d, want 1", counter.signs)
+	}
+
+	// Salted data: the timing-equalization legacy pass must reuse the
+	// signature, not request a second one.
+	counter.signs = 0
+	if _, err := enc.DecryptAndUpgrade(counter, pubKey, serverSecret, "alice", "account/x", ciphertext, nil); err != nil {
+		t.Fatalf("DecryptAndUpgrade salted: %v", err)
+	}
+	if counter.signs != 1 {
+		t.Errorf("DecryptAndUpgrade (salted) signs = %d, want 1", counter.signs)
+	}
+
+	// Legacy data: fallback decryption and the upgrade re-encryption must
+	// also reuse the one signature.
+	legacyCiphertext, err := enc.EncryptLegacy(ag, pubKey, serverSecret, "alice", "account/x", plaintext)
+	if err != nil {
+		t.Fatalf("EncryptLegacy: %v", err)
+	}
+	counter.signs = 0
+	var upgraded []byte
+	if _, err := enc.DecryptAndUpgrade(counter, pubKey, serverSecret, "alice", "account/x", legacyCiphertext, func(ct []byte) error {
+		upgraded = ct
+		return nil
+	}); err != nil {
+		t.Fatalf("DecryptAndUpgrade legacy: %v", err)
+	}
+	if counter.signs != 1 {
+		t.Errorf("DecryptAndUpgrade (legacy upgrade) signs = %d, want 1", counter.signs)
+	}
+	if upgraded == nil {
+		t.Fatal("writeback should have been called for legacy data")
+	}
+	if got, err := enc.Decrypt(ag, pubKey, serverSecret, "alice", "account/x", upgraded); err != nil || !bytes.Equal(got, plaintext) {
+		t.Errorf("upgraded ciphertext roundtrip: got %q, err %v", got, err)
+	}
+}
