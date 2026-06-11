@@ -420,6 +420,13 @@ func TestValidateVaultName(t *testing.T) {
 		{"has:colon", true},
 		{"has\\back", true},
 		{"", true},
+		{"esc\x1b[2Jname", true},   // ANSI escape (terminal injection)
+		{"new\nline", true},        // C0 control character
+		{"tab\there", true},        // C0 control character
+		{"del\x7fchar", true},      // DEL
+		{"csi\u009bname", true},   // C1 control character
+		{"bad\xffutf8", true},      // invalid UTF-8
+		{"æbleflæsk", false},       // non-ASCII letters are fine
 	}
 	for _, tt := range tests {
 		err := mgr.Create(tt.name, "alice", ag, pubKey)

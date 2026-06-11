@@ -374,6 +374,53 @@ func TestParseVaultSyntax(t *testing.T) {
 			argv:    []string{"vault", "rotate", "../evil"},
 			wantErr: true,
 		},
+		// Control characters and invalid UTF-8 in paths and names are
+		// rejected to prevent terminal escape injection via list output.
+		{
+			name:    "get path with ANSI escape",
+			argv:    []string{"get", "evil\x1b[2J/path"},
+			wantErr: true,
+		},
+		{
+			name:    "set path with newline",
+			argv:    []string{"set", "evil\npath"},
+			wantErr: true,
+		},
+		{
+			name:    "set path with DEL",
+			argv:    []string{"set", "evil\x7fpath"},
+			wantErr: true,
+		},
+		{
+			name:    "get path with C1 control character",
+			argv:    []string{"get", "evil\u009bpath"},
+			wantErr: true,
+		},
+		{
+			name:    "get path with invalid UTF-8",
+			argv:    []string{"get", "evil\xffpath"},
+			wantErr: true,
+		},
+		{
+			name:    "list glob prefix with ANSI escape",
+			argv:    []string{"ls", "evil\x1b[2J*"},
+			wantErr: true,
+		},
+		{
+			name:    "vault create with ANSI escape",
+			argv:    []string{"vault", "create", "evil\x1b[2Jname"},
+			wantErr: true,
+		},
+		{
+			name:    "move destination with ANSI escape",
+			argv:    []string{"move", "src", "evil\x1bpath"},
+			wantErr: true,
+		},
+		{
+			name: "get path with non-ASCII letters",
+			argv: []string{"get", "konti/æble"},
+			want: command.Command{Op: command.OpGet, Path: "konti/æble"},
+		},
 		{
 			name:    "vault rotate no name",
 			argv:    []string{"vault", "rotate"},

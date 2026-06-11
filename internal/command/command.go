@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"unicode/utf8"
 
 	"go.olrik.dev/keyhole/internal/vault"
 )
@@ -394,6 +395,22 @@ func validateVaultName(name string) error {
 	return vault.ValidateVaultName(name)
 }
 
+// checkPathRunes rejects paths containing control characters or invalid
+// UTF-8. Secret paths are echoed to other vault members' terminals by list
+// output, so anything that could carry a terminal escape sequence (C0
+// controls, DEL, C1 controls, raw non-UTF-8 bytes) is refused at input.
+func checkPathRunes(p string) error {
+	if !utf8.ValidString(p) {
+		return fmt.Errorf("path contains invalid UTF-8")
+	}
+	for _, c := range p {
+		if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+			return fmt.Errorf("path contains invalid character %q", c)
+		}
+	}
+	return nil
+}
+
 // sanitizeGlobPrefix validates a glob prefix (the part before a trailing *).
 // Unlike sanitizePath it does not call path.Clean, preserving a trailing slash
 // so that "account/*" matches only under "account/" and not "accountant/...".
@@ -403,6 +420,9 @@ func sanitizeGlobPrefix(p string) (string, error) {
 	}
 	if len(p) > maxPathLength {
 		return "", fmt.Errorf("path exceeds maximum length of %d characters", maxPathLength)
+	}
+	if err := checkPathRunes(p); err != nil {
+		return "", err
 	}
 	if path.IsAbs(p) {
 		return "", fmt.Errorf("path must be relative")
@@ -428,6 +448,9 @@ func sanitizePath(p string) (string, error) {
 	}
 	if strings.Contains(p, ":") {
 		return "", fmt.Errorf("path must not contain ':'")
+	}
+	if err := checkPathRunes(p); err != nil {
+		return "", err
 	}
 	cleaned := path.Clean(p)
 	// path.Clean may produce an absolute path if p starts with /; reject that

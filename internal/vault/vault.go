@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/hkdf"
 	"golang.org/x/crypto/ssh"
@@ -827,9 +828,16 @@ func ValidateVaultName(name string) error {
 	if strings.HasPrefix(name, "_") {
 		return fmt.Errorf("vault names starting with '_' are reserved")
 	}
+	// Vault names appear in other members' terminals (vault list, move
+	// confirmations), so control characters (C0, DEL, C1) and invalid UTF-8
+	// are rejected to prevent terminal escape injection.
+	if !utf8.ValidString(name) {
+		return fmt.Errorf("vault name contains invalid UTF-8")
+	}
 	for _, c := range name {
 		if c == '/' || c == '.' || c == '\\' || c == ':' || c == '\x00' ||
-			c == '*' || c == '?' || c == '[' || c == ']' {
+			c == '*' || c == '?' || c == '[' || c == ']' ||
+			c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
 			return fmt.Errorf("vault name contains invalid character %q", c)
 		}
 	}
