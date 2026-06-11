@@ -173,6 +173,12 @@ func New(cfg Config) (*Server, error) {
 // AddUserKey writes a public key to the user's authorized_keys file.
 // Used for bootstrapping the first admin and for testing.
 func (s *Server) AddUserKey(username string, pubKey gossh.PublicKey) error {
+	// Apply the same validation as registration: the username becomes a
+	// path component under the data dir and must not collide with the
+	// reserved internal directories (vaults, invites).
+	if err := command.ValidateUsername(username); err != nil {
+		return fmt.Errorf("invalid username: %w", err)
+	}
 	userDir := filepath.Join(s.cfg.DataDir, username)
 	if isSymlink(userDir) {
 		return fmt.Errorf("symlink detected at user directory for %q", username)

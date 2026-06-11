@@ -263,7 +263,7 @@ func parseVaultSubcommand(args []string) (Command, error) {
 		if err := validateVaultName(subArgs[0]); err != nil {
 			return Command{}, err
 		}
-		if err := validateUsername(subArgs[1]); err != nil {
+		if err := ValidateUsername(subArgs[1]); err != nil {
 			return Command{}, fmt.Errorf("target user: %w", err)
 		}
 		return Command{Op: OpVaultInvite, Vault: subArgs[0], TargetUser: subArgs[1]}, nil
@@ -284,7 +284,7 @@ func parseVaultSubcommand(args []string) (Command, error) {
 		if err := validateVaultName(subArgs[0]); err != nil {
 			return Command{}, err
 		}
-		if err := validateUsername(subArgs[1]); err != nil {
+		if err := ValidateUsername(subArgs[1]); err != nil {
 			return Command{}, fmt.Errorf("target user: %w", err)
 		}
 		return Command{Op: OpVaultPromote, Vault: subArgs[0], TargetUser: subArgs[1]}, nil
@@ -296,7 +296,7 @@ func parseVaultSubcommand(args []string) (Command, error) {
 		if err := validateVaultName(subArgs[0]); err != nil {
 			return Command{}, err
 		}
-		if err := validateUsername(subArgs[1]); err != nil {
+		if err := ValidateUsername(subArgs[1]); err != nil {
 			return Command{}, fmt.Errorf("target user: %w", err)
 		}
 		return Command{Op: OpVaultDemote, Vault: subArgs[0], TargetUser: subArgs[1]}, nil
@@ -341,7 +341,7 @@ func parseVaultSubcommand(args []string) (Command, error) {
 		if err := validateVaultName(subArgs[0]); err != nil {
 			return Command{}, err
 		}
-		if err := validateUsername(subArgs[1]); err != nil {
+		if err := ValidateUsername(subArgs[1]); err != nil {
 			return Command{}, fmt.Errorf("target user: %w", err)
 		}
 		return Command{Op: OpVaultRevoke, Vault: subArgs[0], TargetUser: subArgs[1]}, nil

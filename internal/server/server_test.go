@@ -2460,3 +2460,39 @@ func TestVaultRevokePrintsRotateHint(t *testing.T) {
 		t.Errorf("revoke output = %q, expected hint recommending 'vault rotate tv'", out)
 	}
 }
+
+func TestAddUserKeyRejectsInvalidUsernames(t *testing.T) {
+	dataDir := testDataDir(t)
+	user := newTestUser(t, "alice")
+
+	srv, err := server.New(server.Config{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	defer srv.Close()
+
+	for _, name := range []string{
+		"..",                 // escapes the data directory
+		"../evil",            // path separator + traversal
+		"a/b",                // path separator
+		"vaults",             // collides with the vault namespace
+		"invites",            // collides with the invite namespace
+		"",                   // empty
+		strings.Repeat("a", 65), // over the length limit
+		"esc\x1bname",        // control character
+	} {
+		if err := srv.AddUserKey(name, user.sshPub); err == nil {
+			t.Errorf("AddUserKey(%q) should be rejected", name)
+		}
+	}
+
+	// The traversal attempts must not have created anything outside dataDir.
+	if _, err := os.Stat(filepath.Join(dataDir, "..", ".ssh")); err == nil {
+		t.Error("AddUserKey escaped the data directory")
+	}
+
+	// A valid name still works.
+	if err := srv.AddUserKey("alice", user.sshPub); err != nil {
+		t.Errorf("AddUserKey(alice): %v", err)
+	}
+}

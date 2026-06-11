@@ -888,7 +888,7 @@ func (h *Handler) handleInvite(sess ssh.Session, username string) error {
 
 func (h *Handler) handleRegister(sess ssh.Session, username string, pubKey gossh.PublicKey, inviteCode string) error {
 	// Validate username
-	if err := validateUsername(username); err != nil {
+	if err := ValidateUsername(username); err != nil {
 		return err
 	}
 
@@ -1249,10 +1249,10 @@ var reservedUsernames = map[string]bool{
 	"invites": true,
 }
 
-// validateUsername rejects usernames that contain characters outside the safe
+// ValidateUsername rejects usernames that contain characters outside the safe
 // set [a-zA-Z0-9_-]. An allowlist prevents log injection (newlines, control
 // characters), filesystem edge cases, and terminal escape sequences.
-func validateUsername(username string) error {
+func ValidateUsername(username string) error {
 	if username == "" {
 		return fmt.Errorf("username cannot be empty")
 	}
