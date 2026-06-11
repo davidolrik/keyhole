@@ -41,8 +41,8 @@ func TestParse(t *testing.T) {
 		},
 		{
 			name: "register command",
-			argv: []string{"register", "kh_abc123"},
-			want: command.Command{Op: command.OpRegister, InviteCode: "kh_abc123"},
+			argv: []string{"register", "kh_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"},
+			want: command.Command{Op: command.OpRegister, InviteCode: "kh_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"},
 		},
 		{
 			name: "ls alias",
@@ -182,6 +182,51 @@ func TestParse(t *testing.T) {
 		{
 			name:    "register with carriage return in invite code",
 			argv:    []string{"register", "kh_abc\rdef"},
+			wantErr: true,
+		},
+		{
+			name:    "register with empty invite code",
+			argv:    []string{"register", ""},
+			wantErr: true,
+		},
+		{
+			name:    "register with reserved directory name as code",
+			argv:    []string{"register", "consumed"},
+			wantErr: true,
+		},
+		{
+			name:    "register without kh_ prefix",
+			argv:    []string{"register", "aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344"},
+			wantErr: true,
+		},
+		{
+			name:    "register with too-short invite code",
+			argv:    []string{"register", "kh_abc123"},
+			wantErr: true,
+		},
+		{
+			name:    "path with reserved double-underscore prefix",
+			argv:    []string{"get", "__vault_key__/tv"},
+			wantErr: true,
+		},
+		{
+			name:    "set path with reserved double-underscore prefix",
+			argv:    []string{"set", "__anything/foo"},
+			wantErr: true,
+		},
+		{
+			name: "path with double underscore in later component",
+			argv: []string{"get", "a/__b"},
+			want: command.Command{Op: command.OpGet, Path: "a/__b"},
+		},
+		{
+			name: "path with single underscore prefix",
+			argv: []string{"get", "_private/foo"},
+			want: command.Command{Op: command.OpGet, Path: "_private/foo"},
+		},
+		{
+			name:    "glob with reserved double-underscore prefix",
+			argv:    []string{"ls", "__vault*"},
 			wantErr: true,
 		},
 	}

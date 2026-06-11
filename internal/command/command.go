@@ -435,6 +435,10 @@ func sanitizeGlobPrefix(p string) (string, error) {
 			return "", fmt.Errorf("path component %q is not allowed (starts with '.')", component)
 		}
 	}
+	// Match sanitizePath: leading "__" is reserved for internal namespaces.
+	if strings.HasPrefix(p, "__") {
+		return "", fmt.Errorf("paths starting with '__' are reserved")
+	}
 	return p, nil
 }
 
@@ -467,17 +471,35 @@ func sanitizePath(p string) (string, error) {
 			return "", fmt.Errorf("path component %q is not allowed (starts with '.')", component)
 		}
 	}
+	// Paths starting with "__" are reserved for internal key-derivation
+	// namespaces (e.g. the "__vault_key__/" challenge prefix), keeping user
+	// paths structurally distinct from internal challenges.
+	if strings.HasPrefix(cleaned, "__") {
+		return "", fmt.Errorf("paths starting with '__' are reserved")
+	}
 	return cleaned, nil
 }
 
-const maxInviteCodeLength = 256
+const (
+	maxInviteCodeLength = 256
+	inviteCodePrefix    = "kh_"
+	// minInviteCodeLength requires a meaningful random suffix after the
+	// prefix. Generated codes are kh_ plus 64 hex characters; the minimum
+	// also rejects empty codes and reserved names (e.g. "consumed") that
+	// would otherwise resolve to directories under invites/.
+	minInviteCodeLength = len(inviteCodePrefix) + 32
+)
 
-// validateInviteCode rejects invite codes containing path-unsafe or
-// control characters. Control characters (< 0x20) are rejected to
-// prevent log injection and filesystem edge cases.
+// validateInviteCode rejects invite codes that do not have the generated
+// kh_<hex> shape, as well as path-unsafe or control characters. Control
+// characters (< 0x20) are rejected to prevent log injection and filesystem
+// edge cases.
 func validateInviteCode(code string) error {
 	if len(code) > maxInviteCodeLength {
 		return fmt.Errorf("invite code exceeds maximum length of %d characters", maxInviteCodeLength)
+	}
+	if len(code) < minInviteCodeLength || !strings.HasPrefix(code, inviteCodePrefix) {
+		return fmt.Errorf("invalid invite code format")
 	}
 	for _, c := range code {
 		if c == '/' || c == '\\' || c == '.' || c < ' ' {

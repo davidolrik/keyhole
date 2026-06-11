@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -586,7 +587,6 @@ func TestLsAlias(t *testing.T) {
 		t.Errorf("ls output %q != list output %q", lsOut, listOut)
 	}
 }
-
 
 func TestHelp(t *testing.T) {
 	addr, _, alice := testServerSetup(t)
@@ -2030,7 +2030,7 @@ func TestCleanupExpiredInvitesRespectsConfig(t *testing.T) {
 
 	// Configure a short invite TTL of 1 hour
 	cfg := server.Config{
-		DataDir:      dataDir,
+		DataDir:       dataDir,
 		InviteCodeTTL: 1 * time.Hour,
 	}
 	_, err := server.New(cfg)
@@ -2472,14 +2472,14 @@ func TestAddUserKeyRejectsInvalidUsernames(t *testing.T) {
 	defer srv.Close()
 
 	for _, name := range []string{
-		"..",                 // escapes the data directory
-		"../evil",            // path separator + traversal
-		"a/b",                // path separator
-		"vaults",             // collides with the vault namespace
-		"invites",            // collides with the invite namespace
-		"",                   // empty
+		"..",                    // escapes the data directory
+		"../evil",               // path separator + traversal
+		"a/b",                   // path separator
+		"vaults",                // collides with the vault namespace
+		"invites",               // collides with the invite namespace
+		"",                      // empty
 		strings.Repeat("a", 65), // over the length limit
-		"esc\x1bname",        // control character
+		"esc\x1bname",           // control character
 	} {
 		if err := srv.AddUserKey(name, user.sshPub); err == nil {
 			t.Errorf("AddUserKey(%q) should be rejected", name)
@@ -2494,5 +2494,51 @@ func TestAddUserKeyRejectsInvalidUsernames(t *testing.T) {
 	// A valid name still works.
 	if err := srv.AddUserKey("alice", user.sshPub); err != nil {
 		t.Errorf("AddUserKey(alice): %v", err)
+	}
+}
+
+func TestRegisterRejectsCorruptInviteTimestamp(t *testing.T) {
+	addr, dataDir, _ := testServerSetup(t)
+
+	// Plant an invite file whose content is not a valid RFC 3339 timestamp.
+	// It must be treated as invalid, not as never-expiring.
+	code := "kh_" + strings.Repeat("ab", 32)
+	invitesDir := filepath.Join(dataDir, "invites")
+	if err := os.MkdirAll(invitesDir, 0700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	invitePath := filepath.Join(invitesDir, code)
+	if err := os.WriteFile(invitePath, []byte("not-a-timestamp"), 0600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	bob := newTestUser(t, "bob")
+	out, err := sshRunWithStdin(t, addr, bob.cfg, nil, "register "+code, "y\n")
+	if err == nil {
+		t.Fatalf("register with corrupt invite should fail (output: %q)", out)
+	}
+
+	// The corrupt invite is removed so it cannot be retried forever.
+	if _, err := os.Stat(invitePath); !errors.Is(err, os.ErrNotExist) {
+		t.Error("corrupt invite file should be removed")
+	}
+}
+
+func TestRegisterRejectsEmptyInviteFile(t *testing.T) {
+	addr, dataDir, _ := testServerSetup(t)
+
+	code := "kh_" + strings.Repeat("cd", 32)
+	invitesDir := filepath.Join(dataDir, "invites")
+	if err := os.MkdirAll(invitesDir, 0700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	invitePath := filepath.Join(invitesDir, code)
+	if err := os.WriteFile(invitePath, nil, 0600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	bob := newTestUser(t, "bob")
+	if out, err := sshRunWithStdin(t, addr, bob.cfg, nil, "register "+code, "y\n"); err == nil {
+		t.Fatalf("register with empty invite file should fail (output: %q)", out)
 	}
 }

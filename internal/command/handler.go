@@ -909,15 +909,15 @@ func (h *Handler) handleRegister(sess ssh.Session, username string, pubKey gossh
 		os.Stat(filepath.Join(h.dataDir, username, ".ssh", "authorized_keys"))
 		return fmt.Errorf("invalid or expired invite code")
 	}
-	if len(inviteData) > 0 {
-		created, err := time.Parse(time.RFC3339, string(inviteData))
-		if err == nil && time.Since(created) > h.inviteCodeTTL {
-			if rmErr := os.Remove(invitePath); rmErr != nil {
-				log.Printf("WARNING: failed to remove expired invite %s: %v", invitePath, rmErr)
-			}
-			os.Stat(filepath.Join(h.dataDir, username, ".ssh", "authorized_keys"))
-			return fmt.Errorf("invalid or expired invite code")
+	// An invite whose timestamp does not parse is treated as invalid rather
+	// than never-expiring; it is removed like an expired one.
+	created, parseErr := time.Parse(time.RFC3339, string(inviteData))
+	if parseErr != nil || time.Since(created) > h.inviteCodeTTL {
+		if rmErr := os.Remove(invitePath); rmErr != nil {
+			log.Printf("WARNING: failed to remove expired invite %s: %v", invitePath, rmErr)
 		}
+		os.Stat(filepath.Join(h.dataDir, username, ".ssh", "authorized_keys"))
+		return fmt.Errorf("invalid or expired invite code")
 	}
 
 	// Check user doesn't already exist. Return the same generic error as
