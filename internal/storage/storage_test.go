@@ -274,3 +274,70 @@ func TestFileStore_ListEmpty(t *testing.T) {
 		t.Errorf("List empty user = %v, want empty", got)
 	}
 }
+
+func TestWriteFileAtomic(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "members.json")
+
+	if err := storage.WriteFileAtomic(path, []byte("first"), 0600); err != nil {
+		t.Fatalf("WriteFileAtomic create: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if string(got) != "first" {
+		t.Errorf("content = %q, want first", got)
+	}
+
+	// Overwrite replaces content.
+	if err := storage.WriteFileAtomic(path, []byte("second"), 0600); err != nil {
+		t.Fatalf("WriteFileAtomic overwrite: %v", err)
+	}
+	got, _ = os.ReadFile(path)
+	if string(got) != "second" {
+		t.Errorf("content after overwrite = %q, want second", got)
+	}
+
+	// Permissions are enforced.
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0600 {
+		t.Errorf("perm = %04o, want 0600", perm)
+	}
+
+	// No temp residue is left behind.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 1 {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Errorf("directory entries = %v, want only members.json", names)
+	}
+}
+
+func TestWriteFileAtomicRejectsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("victim"), 0600); err != nil {
+		t.Fatalf("WriteFile target: %v", err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	if err := storage.WriteFileAtomic(link, []byte("attack"), 0600); err == nil {
+		t.Fatal("WriteFileAtomic should reject a symlink destination")
+	}
+	got, _ := os.ReadFile(target)
+	if string(got) != "victim" {
+		t.Errorf("symlink target content = %q, want untouched victim", got)
+	}
+}

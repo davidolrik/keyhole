@@ -142,6 +142,53 @@ func WriteFileNoFollow(path string, data []byte, perm os.FileMode) error {
 	return writeErr
 }
 
+// WriteFileAtomic writes data to path by writing a temporary file in the
+// same directory, syncing it, and renaming it into place. A crash can never
+// leave path truncated or partially written — it holds either the old or the
+// new content. Used for files whose corruption would lose access rather than
+// data that can simply be rewritten (vault membership, wrapped keys).
+//
+// Symlinks at path are rejected to match WriteFileNoFollow. The check is not
+// subject to a traversal TOCTOU race: rename replaces a symlink at the
+// destination rather than following it, so a symlink planted after the check
+// is destroyed, never written through.
+func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("symlink detected at %q", filepath.Base(path))
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func(err error) error {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		return cleanup(err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return cleanup(err)
+	}
+	// Sync before rename so the rename never publishes a file whose content
+	// has not reached disk.
+	if err := tmp.Sync(); err != nil {
+		return cleanup(err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
 // removeNoFollow verifies a path is not a symlink using Lstat, then removes it.
 // Unlike reads and writes, os.Remove on a symlink removes the link itself (not
 // the target), so there is no traversal risk. The check prevents accidental

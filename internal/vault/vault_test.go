@@ -672,12 +672,15 @@ func TestAcceptCleansUpKeyOnMembersWriteFailure(t *testing.T) {
 		t.Fatalf("Invite: %v", err)
 	}
 
-	// Make members.json read-only so the write fails after vault key is written
-	membersPath := filepath.Join(dir, "vaults", "tv", "members.json")
-	if err := os.Chmod(membersPath, 0400); err != nil {
+	// Make the vault directory read-only so the members.json write fails
+	// after the vault key is written. members.json is replaced via an
+	// atomic temp-file rename, so writability is determined by the
+	// directory, not the file.
+	vaultDir := filepath.Join(dir, "vaults", "tv")
+	if err := os.Chmod(vaultDir, 0500); err != nil {
 		t.Fatalf("Chmod: %v", err)
 	}
-	defer os.Chmod(membersPath, 0600) // restore for cleanup
+	defer os.Chmod(vaultDir, 0700) // restore for cleanup
 
 	// Accept should fail because members.json can't be written
 	err = mgr.Accept("tv", "bob", token, bobAg, bobPub)
