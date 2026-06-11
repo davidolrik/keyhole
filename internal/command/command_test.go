@@ -301,6 +301,11 @@ func TestParseVaultSyntax(t *testing.T) {
 			argv: []string{"vault", "list"},
 			want: command.Command{Op: command.OpVaultList},
 		},
+		{
+			name: "vault rotate",
+			argv: []string{"vault", "rotate", "tv"},
+			want: command.Command{Op: command.OpVaultRotate, Vault: "tv"},
+		},
 		// Move command
 		{
 			name: "move personal to vault",
@@ -362,6 +367,21 @@ func TestParseVaultSyntax(t *testing.T) {
 		{
 			name:    "vault revoke with traversal name",
 			argv:    []string{"vault", "revoke", "../evil", "bob"},
+			wantErr: true,
+		},
+		{
+			name:    "vault rotate with traversal name",
+			argv:    []string{"vault", "rotate", "../evil"},
+			wantErr: true,
+		},
+		{
+			name:    "vault rotate no name",
+			argv:    []string{"vault", "rotate"},
+			wantErr: true,
+		},
+		{
+			name:    "vault rotate extra args",
+			argv:    []string{"vault", "rotate", "tv", "extra"},
 			wantErr: true,
 		},
 		{

@@ -511,3 +511,267 @@ func TestVaultStore_DeleteVaultRejectsSymlink(t *testing.T) {
 		t.Errorf("target file was deleted through symlink: %v", err)
 	}
 }
+
+func TestVaultStore_ListPendingInvites(t *testing.T) {
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+
+	// Missing vault / pending dir → empty, no error
+	users, err := store.ListPendingInvites("teamvault")
+	if err != nil {
+		t.Fatalf("ListPendingInvites empty: %v", err)
+	}
+	if len(users) != 0 {
+		t.Errorf("ListPendingInvites = %v, want empty", users)
+	}
+
+	if err := store.WritePendingInvite("teamvault", "bob", []byte("invite-b")); err != nil {
+		t.Fatalf("WritePendingInvite bob: %v", err)
+	}
+	if err := store.WritePendingInvite("teamvault", "carol", []byte("invite-c")); err != nil {
+		t.Fatalf("WritePendingInvite carol: %v", err)
+	}
+
+	users, err = store.ListPendingInvites("teamvault")
+	if err != nil {
+		t.Fatalf("ListPendingInvites: %v", err)
+	}
+	if len(users) != 2 || users[0] != "bob" || users[1] != "carol" {
+		t.Errorf("ListPendingInvites = %v, want [bob carol]", users)
+	}
+}
+
+func TestVaultStore_StagedVaultKeyCommit(t *testing.T) {
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+
+	if err := store.WriteVaultKey("teamvault", "alice", []byte("old-wrapped")); err != nil {
+		t.Fatalf("WriteVaultKey: %v", err)
+	}
+	if err := store.StageVaultKey("teamvault", "alice", []byte("new-wrapped")); err != nil {
+		t.Fatalf("StageVaultKey: %v", err)
+	}
+
+	// Before commit, ReadVaultKey must return the old key.
+	got, err := store.ReadVaultKey("teamvault", "alice")
+	if err != nil {
+		t.Fatalf("ReadVaultKey before commit: %v", err)
+	}
+	if string(got) != "old-wrapped" {
+		t.Errorf("ReadVaultKey before commit = %q, want old-wrapped", got)
+	}
+
+	staged, err := store.ListStagedVaultKeys("teamvault")
+	if err != nil {
+		t.Fatalf("ListStagedVaultKeys: %v", err)
+	}
+	if len(staged) != 1 || staged[0] != "alice" {
+		t.Errorf("ListStagedVaultKeys = %v, want [alice]", staged)
+	}
+
+	if err := store.CommitStagedVaultKey("teamvault", "alice"); err != nil {
+		t.Fatalf("CommitStagedVaultKey: %v", err)
+	}
+
+	got, err = store.ReadVaultKey("teamvault", "alice")
+	if err != nil {
+		t.Fatalf("ReadVaultKey after commit: %v", err)
+	}
+	if string(got) != "new-wrapped" {
+		t.Errorf("ReadVaultKey after commit = %q, want new-wrapped", got)
+	}
+
+	staged, err = store.ListStagedVaultKeys("teamvault")
+	if err != nil {
+		t.Fatalf("ListStagedVaultKeys after commit: %v", err)
+	}
+	if len(staged) != 0 {
+		t.Errorf("ListStagedVaultKeys after commit = %v, want empty", staged)
+	}
+}
+
+func TestVaultStore_RemoveStagedVaultKey(t *testing.T) {
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+
+	if err := store.StageVaultKey("teamvault", "alice", []byte("new-wrapped")); err != nil {
+		t.Fatalf("StageVaultKey: %v", err)
+	}
+	if err := store.RemoveStagedVaultKey("teamvault", "alice"); err != nil {
+		t.Fatalf("RemoveStagedVaultKey: %v", err)
+	}
+	staged, err := store.ListStagedVaultKeys("teamvault")
+	if err != nil {
+		t.Fatalf("ListStagedVaultKeys: %v", err)
+	}
+	if len(staged) != 0 {
+		t.Errorf("ListStagedVaultKeys = %v, want empty", staged)
+	}
+}
+
+func TestVaultStore_StageVaultSecretAndSwap(t *testing.T) {
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+
+	if err := store.WriteVaultSecret("teamvault", "db/password", []byte("old-ct")); err != nil {
+		t.Fatalf("WriteVaultSecret: %v", err)
+	}
+
+	if err := store.BeginVaultSecretsStaging("teamvault"); err != nil {
+		t.Fatalf("BeginVaultSecretsStaging: %v", err)
+	}
+	if err := store.StageVaultSecret("teamvault", "db/password", []byte("new-ct")); err != nil {
+		t.Fatalf("StageVaultSecret: %v", err)
+	}
+	if !store.HasStagedVaultSecrets("teamvault") {
+		t.Fatal("HasStagedVaultSecrets should be true after staging")
+	}
+
+	// Live secret unchanged until swap.
+	got, err := store.ReadVaultSecret("teamvault", "db/password")
+	if err != nil {
+		t.Fatalf("ReadVaultSecret before swap: %v", err)
+	}
+	if string(got) != "old-ct" {
+		t.Errorf("ReadVaultSecret before swap = %q, want old-ct", got)
+	}
+
+	if err := store.SwapVaultSecrets("teamvault"); err != nil {
+		t.Fatalf("SwapVaultSecrets: %v", err)
+	}
+
+	got, err = store.ReadVaultSecret("teamvault", "db/password")
+	if err != nil {
+		t.Fatalf("ReadVaultSecret after swap: %v", err)
+	}
+	if string(got) != "new-ct" {
+		t.Errorf("ReadVaultSecret after swap = %q, want new-ct", got)
+	}
+	if store.HasStagedVaultSecrets("teamvault") {
+		t.Error("staging dir should be gone after swap")
+	}
+	if store.HasOldVaultSecrets("teamvault") {
+		t.Error("secrets.old should be gone after swap")
+	}
+}
+
+func TestVaultStore_SwapVaultSecretsNoLiveDir(t *testing.T) {
+	// A vault that never had a secret written has no secrets/ dir; the swap
+	// must still install the staged dir.
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+
+	if err := store.BeginVaultSecretsStaging("teamvault"); err != nil {
+		t.Fatalf("BeginVaultSecretsStaging: %v", err)
+	}
+	if err := store.SwapVaultSecrets("teamvault"); err != nil {
+		t.Fatalf("SwapVaultSecrets: %v", err)
+	}
+	if store.HasStagedVaultSecrets("teamvault") {
+		t.Error("staging dir should be gone after swap")
+	}
+}
+
+func TestVaultStore_SwapVaultSecretsRollForward(t *testing.T) {
+	// Simulate the mid-swap crash state: live renamed to secrets.old, staged
+	// dir still present. SwapVaultSecrets must converge to the staged content.
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+
+	if err := store.WriteVaultSecret("teamvault", "db/password", []byte("old-ct")); err != nil {
+		t.Fatalf("WriteVaultSecret: %v", err)
+	}
+	if err := store.BeginVaultSecretsStaging("teamvault"); err != nil {
+		t.Fatalf("BeginVaultSecretsStaging: %v", err)
+	}
+	if err := store.StageVaultSecret("teamvault", "db/password", []byte("new-ct")); err != nil {
+		t.Fatalf("StageVaultSecret: %v", err)
+	}
+
+	vaultDir := filepath.Join(dir, "vaults", "teamvault")
+	if err := os.Rename(filepath.Join(vaultDir, "secrets"), filepath.Join(vaultDir, "secrets.old")); err != nil {
+		t.Fatalf("simulate crash rename: %v", err)
+	}
+
+	if err := store.SwapVaultSecrets("teamvault"); err != nil {
+		t.Fatalf("SwapVaultSecrets roll-forward: %v", err)
+	}
+	got, err := store.ReadVaultSecret("teamvault", "db/password")
+	if err != nil {
+		t.Fatalf("ReadVaultSecret: %v", err)
+	}
+	if string(got) != "new-ct" {
+		t.Errorf("ReadVaultSecret = %q, want new-ct", got)
+	}
+	if store.HasOldVaultSecrets("teamvault") {
+		t.Error("secrets.old should be cleaned up")
+	}
+}
+
+func TestVaultStore_SwapVaultSecretsOldLeftoverOnly(t *testing.T) {
+	// Crash state: swap completed (staged dir installed as live) but
+	// secrets.old was not removed. Swap must just clean up.
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+
+	if err := store.WriteVaultSecret("teamvault", "db/password", []byte("new-ct")); err != nil {
+		t.Fatalf("WriteVaultSecret: %v", err)
+	}
+	vaultDir := filepath.Join(dir, "vaults", "teamvault")
+	if err := os.MkdirAll(filepath.Join(vaultDir, "secrets.old"), 0700); err != nil {
+		t.Fatalf("mkdir secrets.old: %v", err)
+	}
+
+	if err := store.SwapVaultSecrets("teamvault"); err != nil {
+		t.Fatalf("SwapVaultSecrets cleanup: %v", err)
+	}
+	got, err := store.ReadVaultSecret("teamvault", "db/password")
+	if err != nil {
+		t.Fatalf("ReadVaultSecret: %v", err)
+	}
+	if string(got) != "new-ct" {
+		t.Errorf("ReadVaultSecret = %q, want new-ct", got)
+	}
+	if store.HasOldVaultSecrets("teamvault") {
+		t.Error("secrets.old should be cleaned up")
+	}
+}
+
+func TestVaultStore_RemoveStagedVaultSecrets(t *testing.T) {
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+
+	if err := store.BeginVaultSecretsStaging("teamvault"); err != nil {
+		t.Fatalf("BeginVaultSecretsStaging: %v", err)
+	}
+	if err := store.StageVaultSecret("teamvault", "db/password", []byte("new-ct")); err != nil {
+		t.Fatalf("StageVaultSecret: %v", err)
+	}
+	if err := store.RemoveStagedVaultSecrets("teamvault"); err != nil {
+		t.Fatalf("RemoveStagedVaultSecrets: %v", err)
+	}
+	if store.HasStagedVaultSecrets("teamvault") {
+		t.Error("staging dir should be gone")
+	}
+}
+
+func TestVaultStore_StageVaultSecretRejectsTraversal(t *testing.T) {
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+
+	if err := store.BeginVaultSecretsStaging("teamvault"); err != nil {
+		t.Fatalf("BeginVaultSecretsStaging: %v", err)
+	}
+	// Traversal paths must not escape the staging root; the write lands on
+	// the sentinel invalid-path file (or errors), never outside the root.
+	if err := store.StageVaultSecret("teamvault", "../../escape", []byte("x")); err != nil {
+		// An error is acceptable; escape is not.
+		t.Logf("StageVaultSecret traversal returned error (ok): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "escape.enc")); !errors.Is(err, os.ErrNotExist) {
+		t.Error("traversal path escaped the staging root")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "vaults", "escape.enc")); !errors.Is(err, os.ErrNotExist) {
+		t.Error("traversal path escaped into the vaults root")
+	}
+}

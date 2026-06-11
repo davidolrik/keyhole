@@ -100,6 +100,8 @@ func (h *Handler) Handle(sess ssh.Session, username string, pubKey gossh.PublicK
 		return h.handleVaultDemote(sess, username, cmd.Vault, cmd.TargetUser)
 	case OpVaultRevoke:
 		return h.handleVaultRevoke(sess, username, cmd.Vault, cmd.TargetUser)
+	case OpVaultRotate:
+		return h.handleVaultRotate(sess, username, pubKey, cmd.Vault)
 	case OpVaultMembers:
 		return h.handleVaultMembers(sess, username, cmd.Vault)
 	case OpVaultList:
@@ -301,7 +303,7 @@ func (h *Handler) handleVaultDelete(sess ssh.Session, username string, pubKey go
 		return fmt.Errorf("read secret: %w", err)
 	}
 
-	plaintext, err := decryptVaultSecret(vaultKey, path, h.serverSecret, ciphertext, func(upgraded []byte) error {
+	plaintext, err := crypto.DecryptVaultSecret(vaultKey,path, h.serverSecret, ciphertext, func(upgraded []byte) error {
 		return h.fileStore.WriteVaultSecret(vaultName, path, upgraded)
 	})
 	if err != nil {
@@ -353,7 +355,7 @@ func (h *Handler) handleVaultGet(sess ssh.Session, username string, pubKey gossh
 		return fmt.Errorf("read secret: %w", err)
 	}
 
-	plaintext, err := decryptVaultSecret(vaultKey, path, h.serverSecret, ciphertext, func(upgraded []byte) error {
+	plaintext, err := crypto.DecryptVaultSecret(vaultKey,path, h.serverSecret, ciphertext, func(upgraded []byte) error {
 		return h.fileStore.WriteVaultSecret(vaultName, path, upgraded)
 	})
 	if err != nil {
@@ -585,6 +587,69 @@ func (h *Handler) handleVaultRevoke(sess ssh.Session, username, vaultName, targe
 		h.auditLog.VaultOp("revoke", username, sess.RemoteAddr().String(), vaultName, "target", targetUser)
 	}
 	fmt.Fprintf(sess, "Revoked %q from vault %q.\n", targetUser, vaultName)
+	fmt.Fprintf(sess, "Run 'vault rotate %s' to rotate the vault key and cryptographically lock out revoked users.\n", vaultName)
+	return nil
+}
+
+func (h *Handler) handleVaultRotate(sess ssh.Session, username string, pubKey gossh.PublicKey, vaultName string) error {
+	ag, cleanup, err := requireAgent(sess)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	// Use a single error message for "vault not found" and "not owner/admin"
+	// to avoid leaking vault existence to non-members.
+	members, err := h.vaultMgr.Members(vaultName)
+	if err != nil || (members[username] != vault.RoleOwner && members[username] != vault.RoleAdmin) {
+		if h.auditLog != nil {
+			h.auditLog.VaultOpDenied("rotate", username, sess.RemoteAddr().String(), vaultName, "not an owner or admin")
+		}
+		return fmt.Errorf("only a vault owner or admin can rotate a vault")
+	}
+
+	fmt.Fprintf(sess, "WARNING: This will rotate the key for vault %q and re-encrypt all its secrets.\n", vaultName)
+	fmt.Fprintln(sess, "Every other member loses access until they redeem a new invite token.")
+	fmt.Fprintf(sess, "\nType the vault name to confirm: ")
+
+	confirmation, err := readLine(sess, h.readLineTimeout)
+	if err != nil {
+		return fmt.Errorf("read confirmation: %w", err)
+	}
+	if strings.TrimSpace(string(confirmation)) != vaultName {
+		fmt.Fprintln(sess, "Rotate cancelled.")
+		return nil
+	}
+
+	reinvites, err := h.vaultMgr.Rotate(vaultName, username, ag, pubKey)
+	if err != nil {
+		if h.auditLog != nil {
+			h.auditLog.VaultOpDenied("rotate", username, sess.RemoteAddr().String(), vaultName, err.Error())
+		}
+		return fmt.Errorf("vault rotate: %w", err)
+	}
+
+	// Audit the rotation and who was re-invited — never the tokens.
+	if h.auditLog != nil {
+		users := make([]string, 0, len(reinvites))
+		for _, r := range reinvites {
+			users = append(users, r.User)
+		}
+		h.auditLog.VaultOp("rotate", username, sess.RemoteAddr().String(), vaultName, "reinvited", strings.Join(users, ","))
+	}
+
+	fmt.Fprintf(sess, "Vault %q key rotated.\n", vaultName)
+	if len(reinvites) > 0 {
+		fmt.Fprintf(sess, "\nNew invite tokens (expire in %s; deliver securely, never through the vault itself):\n", vault.InviteTTL)
+		for _, r := range reinvites {
+			role := string(r.Role)
+			if role == "" {
+				role = "invited"
+			}
+			fmt.Fprintf(sess, "  %s (%s): %s\n", r.User, role, r.Token)
+		}
+		fmt.Fprintln(sess, "\nMembers redeem with: vault accept "+vaultName+" <token>")
+	}
 	return nil
 }
 
@@ -688,7 +753,7 @@ func (h *Handler) handleMove(sess ssh.Session, username string, pubKey gossh.Pub
 		if err != nil {
 			return fmt.Errorf("read source: %w", err)
 		}
-		plaintext, err = decryptVaultSecret(vaultKey, cmd.Path, h.serverSecret, ciphertext, func(upgraded []byte) error {
+		plaintext, err = crypto.DecryptVaultSecret(vaultKey, cmd.Path, h.serverSecret, ciphertext, func(upgraded []byte) error {
 			return h.fileStore.WriteVaultSecret(cmd.Vault, cmd.Path, upgraded)
 		})
 		if err != nil {
@@ -970,6 +1035,7 @@ func helpText(color bool, version string) string {
 		cmd2("vault promote", yellow+"<name> <user>"+reset, "Promote member to admin") +
 		cmd2("vault demote", yellow+"<name> <user>"+reset, "Demote admin to member") +
 		cmd2("vault revoke", yellow+"<name> <user>"+reset, "Remove user from vault") +
+		cmd2("vault rotate", yellow+"<name>"+reset, "Rotate vault key, re-invite members "+dim+"[admin]"+reset) +
 		cmd2("vault members", yellow+"<name>"+reset, "List vault members") +
 		cmd2("vault destroy", yellow+"<name>"+reset, "Permanently destroy a vault "+dim+"[owner]"+reset) +
 		cmd2("vault list", "", "List your vaults") +
@@ -1005,54 +1071,6 @@ func visibleLen(s string) int {
 		}
 	}
 	return n
-}
-
-// decryptVaultSecret decrypts a vault secret, falling back to legacy (nil-salt)
-// key derivation if the salted key fails. On legacy fallback, re-encrypts with
-// the salted key and calls writeback to persist the upgrade.
-func decryptVaultSecret(vaultKey []byte, path string, serverSecret, ciphertext []byte, writeback func([]byte) error) ([]byte, error) {
-	// Try salted derivation first
-	secretKey, err := crypto.DeriveVaultSecretKey(vaultKey, path, serverSecret)
-	if err != nil {
-		return nil, err
-	}
-	plaintext, err := crypto.DecryptWithKey(secretKey, ciphertext)
-	if err == nil {
-		// Perform equivalent work to the legacy fallback path below so that
-		// both paths take similar time, preventing timing side-channels that
-		// reveal which key derivation scheme was used.
-		dummyKey, _ := crypto.DeriveVaultSecretKeyLegacy(vaultKey, path)
-		if dummyKey != nil {
-			crypto.DecryptWithKey(dummyKey, ciphertext)
-			crypto.Zeroize(dummyKey)
-		}
-		crypto.Zeroize(secretKey)
-		return plaintext, nil
-	}
-
-	// Fall back to legacy (nil-salt) derivation
-	legacyKey, keyErr := crypto.DeriveVaultSecretKeyLegacy(vaultKey, path)
-	if keyErr != nil {
-		crypto.Zeroize(secretKey)
-		return nil, err
-	}
-	plaintext, legacyErr := crypto.DecryptWithKey(legacyKey, ciphertext)
-	crypto.Zeroize(legacyKey)
-	if legacyErr != nil {
-		crypto.Zeroize(secretKey)
-		return nil, err
-	}
-
-	// Re-encrypt with salted key and write back
-	if writeback != nil {
-		newCiphertext, encErr := crypto.EncryptWithKey(secretKey, plaintext)
-		if encErr == nil {
-			writeback(newCiphertext)
-		}
-	}
-	crypto.Zeroize(secretKey)
-
-	return plaintext, nil
 }
 
 // requireAgent returns the forwarded SSH agent from the session, or an error if not available.

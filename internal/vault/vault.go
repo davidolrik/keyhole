@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -23,7 +24,9 @@ import (
 const (
 	vaultKeySize     = 512 // 4096 bits
 	wrappingHKDFInfo = "keyhole-vault-wrapping-v1"
-	vaultInviteTTL   = 72 * time.Hour
+
+	// InviteTTL is how long a vault invite token remains redeemable.
+	InviteTTL = 72 * time.Hour
 )
 
 // Role represents a vault membership role.
@@ -257,14 +260,24 @@ func (m *Manager) Invite(name, inviter, targetUser string, ag agent.ExtendedAgen
 		return "", fmt.Errorf("permission denied: %q is not an owner or admin of vault %q", inviter, name)
 	}
 
+	// An existing member may be re-invited only if they have lost their
+	// wrapped key (e.g. their re-key token from a vault rotation expired).
+	rejoining := false
 	if _, exists := members[targetUser]; exists {
-		return "", fmt.Errorf("user %q is already a member of vault %q", targetUser, name)
+		if _, err := m.store.ReadVaultKey(name, targetUser); err == nil {
+			return "", fmt.Errorf("user %q is already a member of vault %q", targetUser, name)
+		}
+		rejoining = true
 	}
 
 	// Reject if there's already a pending invite to avoid silently
-	// invalidating a previously issued token.
-	if _, err := m.store.ReadPendingInvite(name, targetUser); err == nil {
-		return "", fmt.Errorf("user %q already has a pending invite for vault %q", targetUser, name)
+	// invalidating a previously issued token. A key-less member's pending
+	// invite is presumed stale (a lost or expired re-key token), so it is
+	// replaced instead.
+	if !rejoining {
+		if _, err := m.store.ReadPendingInvite(name, targetUser); err == nil {
+			return "", fmt.Errorf("user %q already has a pending invite for vault %q", targetUser, name)
+		}
 	}
 
 	// Decrypt the inviter's vault key
@@ -274,6 +287,13 @@ func (m *Manager) Invite(name, inviter, targetUser string, ag agent.ExtendedAgen
 	}
 	defer crypto.Zeroize(vaultKey)
 
+	return m.createPendingInvite(name, targetUser, vaultKey)
+}
+
+// createPendingInvite generates a random invite token, wraps vaultKey under
+// the token-derived key, and writes the pending invite for targetUser,
+// replacing any existing one. The caller must hold the vault lock.
+func (m *Manager) createPendingInvite(name, targetUser string, vaultKey []byte) (string, error) {
 	// Generate a random invite token
 	tokenBytes := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, tokenBytes); err != nil {
@@ -336,7 +356,7 @@ func (m *Manager) Accept(name, username, token string, ag agent.ExtendedAgent, p
 	if err != nil {
 		return fmt.Errorf("invalid or expired vault invite")
 	}
-	if time.Since(created) > vaultInviteTTL {
+	if time.Since(created) > InviteTTL {
 		m.store.DeletePendingInvite(name, username)
 		return fmt.Errorf("invalid or expired vault invite")
 	}
@@ -391,31 +411,33 @@ func (m *Manager) Accept(name, username, token string, ag agent.ExtendedAgent, p
 		return fmt.Errorf("wrap vault key: %w", err)
 	}
 
+	// Read members before writing the key so a re-joining member (re-keying
+	// after a vault rotation) can be distinguished from a first-time join.
+	members, err := m.Members(name)
+	if err != nil {
+		return fmt.Errorf("read members: %w", err)
+	}
+	_, rejoining := members[username]
+
 	// Write the user's vault key first, then update members.json.
 	// If members write fails, clean up the vault key to avoid orphaned state.
 	if err := m.store.WriteVaultKey(name, username, wrappedKey); err != nil {
 		return fmt.Errorf("write vault key: %w", err)
 	}
 
-	// Add user to members
-	members, err := m.Members(name)
-	if err != nil {
-		m.store.DeleteVaultKey(name, username)
-		return fmt.Errorf("read members: %w", err)
-	}
-	if _, exists := members[username]; exists {
-		m.store.DeleteVaultKey(name, username)
-		return fmt.Errorf("user %q is already a member of vault %q", username, name)
-	}
-	members[username] = RoleMember
-	membersJSON, err := json.Marshal(members)
-	if err != nil {
-		m.store.DeleteVaultKey(name, username)
-		return fmt.Errorf("marshal members: %w", err)
-	}
-	if err := m.store.WriteVaultMembers(name, membersJSON); err != nil {
-		m.store.DeleteVaultKey(name, username)
-		return fmt.Errorf("write members: %w", err)
+	// A re-joining member keeps their existing role; members.json is
+	// untouched. New members are added with the member role.
+	if !rejoining {
+		members[username] = RoleMember
+		membersJSON, err := json.Marshal(members)
+		if err != nil {
+			m.store.DeleteVaultKey(name, username)
+			return fmt.Errorf("marshal members: %w", err)
+		}
+		if err := m.store.WriteVaultMembers(name, membersJSON); err != nil {
+			m.store.DeleteVaultKey(name, username)
+			return fmt.Errorf("write members: %w", err)
+		}
 	}
 
 	// Remove pending invite — log failures since stale invite files waste
@@ -537,6 +559,180 @@ func (m *Manager) Revoke(name, revoker, targetUser string) error {
 		return fmt.Errorf("revoked membership but failed to delete pending invite: %w", err)
 	}
 
+	return nil
+}
+
+// Reinvite describes a user who must redeem a fresh invite token to regain
+// access after a vault key rotation.
+type Reinvite struct {
+	User  string
+	Role  Role // current vault role; empty for not-yet-accepted invitees
+	Token string
+}
+
+// Rotate replaces the vault key, re-encrypts all vault secrets under it, and
+// preserves the rotator's access. Every other member and pending invitee is
+// issued a fresh invite token that must be redeemed with Accept to regain
+// access; their old wrapped keys and invites are invalidated. Only owners
+// and admins may rotate.
+//
+// All writes are staged before a single atomic commit (the rename of the
+// rotator's staged wrapped key), so a crash either leaves the vault untouched
+// or in a committed state that the next Rotate rolls forward.
+func (m *Manager) Rotate(name, rotator string, ag agent.ExtendedAgent, pubKey ssh.PublicKey) ([]Reinvite, error) {
+	m.lockVault(name)
+	defer m.unlockVault(name)
+
+	members, err := m.Members(name)
+	if err != nil {
+		return nil, fmt.Errorf("read members: %w", err)
+	}
+	role, ok := members[rotator]
+	if !ok || (role != RoleOwner && role != RoleAdmin) {
+		return nil, fmt.Errorf("permission denied: %q is not an owner or admin of vault %q", rotator, name)
+	}
+
+	// Repair any state left behind by an interrupted rotation before
+	// reading the current vault key.
+	if err := m.recoverRotation(name); err != nil {
+		return nil, fmt.Errorf("recover interrupted rotation: %w", err)
+	}
+
+	oldKey, err := m.VaultKey(name, rotator, ag, pubKey)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt vault key: %w", err)
+	}
+	defer crypto.Zeroize(oldKey)
+
+	newKey := make([]byte, vaultKeySize)
+	if _, err := io.ReadFull(rand.Reader, newKey); err != nil {
+		return nil, fmt.Errorf("generate vault key: %w", err)
+	}
+	defer crypto.Zeroize(newKey)
+
+	wrappedKey, err := m.wrapVaultKey(newKey, rotator, name, ag, pubKey)
+	if err != nil {
+		return nil, fmt.Errorf("wrap vault key: %w", err)
+	}
+
+	// Stage the new wrapped key and the re-encrypted secrets. Any failure
+	// before the commit discards the staging and leaves the vault untouched.
+	discard := func() {
+		m.store.RemoveStagedVaultKey(name, rotator)
+		m.store.RemoveStagedVaultSecrets(name)
+	}
+	if err := m.store.StageVaultKey(name, rotator, wrappedKey); err != nil {
+		return nil, fmt.Errorf("stage vault key: %w", err)
+	}
+	if err := m.store.BeginVaultSecretsStaging(name); err != nil {
+		discard()
+		return nil, fmt.Errorf("begin secrets staging: %w", err)
+	}
+	paths, err := m.store.ListVaultSecrets(name, "")
+	if err != nil {
+		discard()
+		return nil, fmt.Errorf("list secrets: %w", err)
+	}
+	for _, path := range paths {
+		ciphertext, err := m.store.ReadVaultSecret(name, path)
+		if err != nil {
+			discard()
+			return nil, fmt.Errorf("read secret %q: %w", path, err)
+		}
+		plaintext, err := crypto.DecryptVaultSecret(oldKey, path, m.serverSecret, ciphertext, nil)
+		if err != nil {
+			discard()
+			return nil, fmt.Errorf("decrypt secret %q: %w", path, err)
+		}
+		secretKey, err := crypto.DeriveVaultSecretKey(newKey, path, m.serverSecret)
+		if err != nil {
+			crypto.Zeroize(plaintext)
+			discard()
+			return nil, fmt.Errorf("derive secret key for %q: %w", path, err)
+		}
+		newCiphertext, err := crypto.EncryptWithKey(secretKey, plaintext)
+		crypto.Zeroize(secretKey)
+		crypto.Zeroize(plaintext)
+		if err != nil {
+			discard()
+			return nil, fmt.Errorf("encrypt secret %q: %w", path, err)
+		}
+		if err := m.store.StageVaultSecret(name, path, newCiphertext); err != nil {
+			discard()
+			return nil, fmt.Errorf("stage secret %q: %w", path, err)
+		}
+	}
+
+	// Commit point: after this rename the rotation is in effect and any
+	// failure is repaired by rolling forward, never back.
+	if err := m.store.CommitStagedVaultKey(name, rotator); err != nil {
+		discard()
+		return nil, fmt.Errorf("commit vault key: %w", err)
+	}
+	if err := m.store.SwapVaultSecrets(name); err != nil {
+		return nil, fmt.Errorf("rotation committed but secrets swap incomplete; rerun vault rotate: %w", err)
+	}
+
+	// Invalidate everyone else's access to the old key and issue fresh
+	// invite tokens: members lose their wrapped keys, and pending invitees
+	// get replacements for invites that wrapped the old key.
+	pending, err := m.store.ListPendingInvites(name)
+	if err != nil {
+		return nil, fmt.Errorf("rotation complete but listing pending invites failed: %w", err)
+	}
+	users := make([]string, 0, len(members)+len(pending))
+	for user := range members {
+		if user != rotator {
+			users = append(users, user)
+		}
+	}
+	for _, user := range pending {
+		if _, isMember := members[user]; !isMember {
+			users = append(users, user)
+		}
+	}
+	sort.Strings(users)
+
+	reinvites := make([]Reinvite, 0, len(users))
+	for _, user := range users {
+		if _, isMember := members[user]; isMember {
+			if err := m.store.DeleteVaultKey(name, user); err != nil && err != storage.ErrNotFound {
+				return nil, fmt.Errorf("rotation complete but deleting old key for %q failed: %w", user, err)
+			}
+		}
+		token, err := m.createPendingInvite(name, user, newKey)
+		if err != nil {
+			return nil, fmt.Errorf("rotation complete but re-invite for %q failed; use vault invite: %w", user, err)
+		}
+		reinvites = append(reinvites, Reinvite{User: user, Role: members[user], Token: token})
+	}
+
+	return reinvites, nil
+}
+
+// recoverRotation repairs on-disk state left by an interrupted rotation:
+// uncommitted staging is discarded; a committed but unfinished secrets swap
+// is rolled forward. The caller must hold the vault lock.
+func (m *Manager) recoverRotation(name string) error {
+	staged, err := m.store.ListStagedVaultKeys(name)
+	if err != nil {
+		return fmt.Errorf("list staged vault keys: %w", err)
+	}
+	if len(staged) > 0 {
+		// A staged wrapped key exists only before the commit point, so the
+		// interrupted rotation never took effect: discard all its staging.
+		for _, user := range staged {
+			if err := m.store.RemoveStagedVaultKey(name, user); err != nil {
+				return fmt.Errorf("remove staged vault key for %q: %w", user, err)
+			}
+		}
+		return m.store.RemoveStagedVaultSecrets(name)
+	}
+	if m.store.HasStagedVaultSecrets(name) || m.store.HasOldVaultSecrets(name) {
+		// No staged wrapped key but staged or displaced secrets remain: the
+		// interrupted rotation committed, so roll its swap forward.
+		return m.store.SwapVaultSecrets(name)
+	}
 	return nil
 }
 

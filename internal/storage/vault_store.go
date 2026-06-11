@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 )
@@ -249,4 +250,157 @@ func (s *FileStore) vaultKeyPath(vault, username string) string {
 
 func (s *FileStore) pendingInvitePath(vault, username string) string {
 	return filepath.Join(s.vaultDir(vault), "pending", username+".invite")
+}
+
+// Vault key rotation staging. A rotation stages its writes so that a crash
+// never leaves a partially rotated vault:
+//   keys/{user}.enc.new   staged wrapped key; its existence marks an
+//                         uncommitted rotation (ReadVaultKey only reads .enc)
+//   secrets.rotating/     complete set of secrets re-encrypted under the new key
+//   secrets.old/          displaced old-key secrets during the swap
+// CommitStagedVaultKey is the atomic commit point (a single os.Rename).
+
+// ListPendingInvites returns the usernames with a pending invite in the vault,
+// sorted. A missing pending directory yields an empty list.
+func (s *FileStore) ListPendingInvites(vault string) ([]string, error) {
+	return s.listDirSuffix(filepath.Join(s.vaultDir(vault), "pending"), ".invite")
+}
+
+// StageVaultKey writes a user's wrapped vault key to the staging path
+// (keys/{user}.enc.new). It is invisible to ReadVaultKey until committed.
+func (s *FileStore) StageVaultKey(vault, username string, wrappedKey []byte) error {
+	fpath := s.vaultKeyPath(vault, username) + ".new"
+	if err := os.MkdirAll(filepath.Dir(fpath), 0700); err != nil {
+		return err
+	}
+	return WriteFileNoFollow(fpath, wrappedKey, 0600)
+}
+
+// CommitStagedVaultKey atomically replaces a user's wrapped vault key with the
+// staged one via a single rename.
+func (s *FileStore) CommitStagedVaultKey(vault, username string) error {
+	fpath := s.vaultKeyPath(vault, username)
+	return os.Rename(fpath+".new", fpath)
+}
+
+// ListStagedVaultKeys returns the usernames with a staged (uncommitted)
+// wrapped vault key, sorted.
+func (s *FileStore) ListStagedVaultKeys(vault string) ([]string, error) {
+	return s.listDirSuffix(filepath.Join(s.vaultDir(vault), "keys"), ".enc.new")
+}
+
+// RemoveStagedVaultKey deletes a user's staged wrapped vault key.
+func (s *FileStore) RemoveStagedVaultKey(vault, username string) error {
+	return removeNoFollow(s.vaultKeyPath(vault, username) + ".new")
+}
+
+// listDirSuffix returns the names of regular files in dir with the given
+// suffix, stripped of that suffix and sorted. Missing dirs yield an empty list.
+func (s *FileStore) listDirSuffix(dir, suffix string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), suffix) {
+			continue
+		}
+		names = append(names, strings.TrimSuffix(e.Name(), suffix))
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+func (s *FileStore) stagingSecretsRoot(vault string) string {
+	return filepath.Join(s.vaultDir(vault), "secrets.rotating")
+}
+
+func (s *FileStore) oldSecretsRoot(vault string) string {
+	return filepath.Join(s.vaultDir(vault), "secrets.old")
+}
+
+// BeginVaultSecretsStaging creates an empty secrets staging directory,
+// discarding any stale staging left by an interrupted rotation.
+func (s *FileStore) BeginVaultSecretsStaging(vault string) error {
+	if err := s.RemoveStagedVaultSecrets(vault); err != nil {
+		return err
+	}
+	return os.MkdirAll(s.stagingSecretsRoot(vault), 0700)
+}
+
+// StageVaultSecret writes an encrypted secret into the staging directory.
+func (s *FileStore) StageVaultSecret(vault, secretPath string, ciphertext []byte) error {
+	root := s.stagingSecretsRoot(vault)
+	fpath := filepath.Join(root, filepath.FromSlash(secretPath)+".enc")
+	if !strings.HasPrefix(fpath, root+string(filepath.Separator)) {
+		fpath = filepath.Join(root, "invalid-path")
+	}
+	if err := os.MkdirAll(filepath.Dir(fpath), 0700); err != nil {
+		return err
+	}
+	return WriteFileNoFollow(fpath, ciphertext, 0600)
+}
+
+// RemoveStagedVaultSecrets deletes the secrets staging directory if present.
+func (s *FileStore) RemoveStagedVaultSecrets(vault string) error {
+	return removeDirNoFollow(s.stagingSecretsRoot(vault))
+}
+
+// HasStagedVaultSecrets reports whether a secrets staging directory exists.
+func (s *FileStore) HasStagedVaultSecrets(vault string) bool {
+	info, err := os.Lstat(s.stagingSecretsRoot(vault))
+	return err == nil && info.IsDir()
+}
+
+// HasOldVaultSecrets reports whether a displaced secrets.old directory exists.
+func (s *FileStore) HasOldVaultSecrets(vault string) bool {
+	info, err := os.Lstat(s.oldSecretsRoot(vault))
+	return err == nil && info.IsDir()
+}
+
+// SwapVaultSecrets installs the staged secrets directory as the live one.
+// It is idempotent and converges from every state an interrupted swap can
+// leave behind: {live, staging}, {old, staging}, and {live, old leftover}.
+func (s *FileStore) SwapVaultSecrets(vault string) error {
+	live := s.vaultSecretsRoot(vault)
+	staging := s.stagingSecretsRoot(vault)
+	old := s.oldSecretsRoot(vault)
+
+	if s.HasStagedVaultSecrets(vault) {
+		if _, err := os.Lstat(live); err == nil {
+			// Discard any old leftover from an earlier interrupted swap
+			// before displacing the live directory.
+			if err := removeDirNoFollow(old); err != nil {
+				return err
+			}
+			if err := os.Rename(live, old); err != nil {
+				return fmt.Errorf("displace live secrets: %w", err)
+			}
+		}
+		if err := os.Rename(staging, live); err != nil {
+			return fmt.Errorf("install staged secrets: %w", err)
+		}
+	}
+	return removeDirNoFollow(old)
+}
+
+// removeDirNoFollow removes a directory tree, atomically rejecting symlinks
+// via O_NOFOLLOW (the DeleteVault pattern). Missing paths are not an error.
+func removeDirNoFollow(path string) error {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if err == syscall.ENOENT {
+			return nil
+		}
+		if err == syscall.ELOOP {
+			return fmt.Errorf("symlink detected at %q", filepath.Base(path))
+		}
+		return &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	syscall.Close(fd)
+	return os.RemoveAll(path)
 }

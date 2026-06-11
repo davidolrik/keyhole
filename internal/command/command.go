@@ -29,6 +29,7 @@ const (
 	OpVaultRevoke
 	OpMove
 	OpDelete
+	OpVaultRotate
 )
 
 // String returns the lowercase name of the operation.
@@ -64,6 +65,8 @@ func (op Op) String() string {
 		return "vault destroy"
 	case OpVaultRevoke:
 		return "vault revoke"
+	case OpVaultRotate:
+		return "vault rotate"
 	case OpMove:
 		return "move"
 	case OpDelete:
@@ -236,7 +239,7 @@ func parseListArg(arg string) (Command, error) {
 // parseVaultSubcommand parses "vault <subcommand> ..." args.
 func parseVaultSubcommand(args []string) (Command, error) {
 	if len(args) == 0 {
-		return Command{}, fmt.Errorf("vault requires a subcommand: create, invite, accept, promote, demote, revoke, members, list, destroy")
+		return Command{}, fmt.Errorf("vault requires a subcommand: create, invite, accept, promote, demote, revoke, rotate, members, list, destroy")
 	}
 
 	sub := args[0]
@@ -320,6 +323,15 @@ func parseVaultSubcommand(args []string) (Command, error) {
 			return Command{}, err
 		}
 		return Command{Op: OpVaultDestroy, Vault: subArgs[0]}, nil
+
+	case "rotate":
+		if len(subArgs) != 1 {
+			return Command{}, fmt.Errorf("vault rotate requires exactly one name argument")
+		}
+		if err := validateVaultName(subArgs[0]); err != nil {
+			return Command{}, err
+		}
+		return Command{Op: OpVaultRotate, Vault: subArgs[0]}, nil
 
 	case "revoke":
 		if len(subArgs) != 2 {

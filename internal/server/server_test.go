@@ -1742,7 +1742,7 @@ func TestHelpIncludesVaultCommands(t *testing.T) {
 	if err != nil {
 		t.Fatalf("help: %v", err)
 	}
-	for _, want := range []string{"vault create", "vault invite", "vault accept", "vault promote", "vault demote", "vault revoke", "vault members", "vault destroy", "vault list", "move"} {
+	for _, want := range []string{"vault create", "vault invite", "vault accept", "vault promote", "vault demote", "vault revoke", "vault rotate", "vault members", "vault destroy", "vault list", "move"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("help output missing %q", want)
 		}
@@ -2341,5 +2341,122 @@ func TestDeleteNotInList(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	if len(lines) != 1 {
 		t.Errorf("list = %q (%d lines), want 1", out, len(lines))
+	}
+}
+
+// rotateToken extracts the re-invite token for user from vault rotate output,
+// formatted as "  user (role): token".
+func rotateToken(t *testing.T, out, user string) string {
+	t.Helper()
+	for _, line := range strings.Split(out, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, user+" (") {
+			_, token, ok := strings.Cut(trimmed, "): ")
+			if !ok {
+				t.Fatalf("malformed reinvite line %q", line)
+			}
+			return strings.TrimSpace(token)
+		}
+	}
+	t.Fatalf("no reinvite token for %q in output: %q", user, out)
+	return ""
+}
+
+func TestVaultRotate(t *testing.T) {
+	addr, _, alice, bob := testServerSetupMultiUser(t)
+
+	sshRun(t, addr, alice.cfg, alice.ag, "vault create tv")
+	tokenOut, _ := sshRun(t, addr, alice.cfg, alice.ag, "vault invite tv bob")
+	sshRun(t, addr, bob.cfg, bob.ag, "vault accept tv "+strings.TrimSpace(tokenOut))
+	sshRunWithStdin(t, addr, alice.cfg, alice.ag, "set tv:shared/secret", "mysecret\n")
+
+	// Alice rotates, confirming with the vault name.
+	out, err := sshRunWithStdin(t, addr, alice.cfg, alice.ag, "vault rotate tv", "tv\n")
+	if err != nil {
+		t.Fatalf("vault rotate: %v (output: %q)", err, out)
+	}
+	if !strings.Contains(out, "rotated") {
+		t.Errorf("vault rotate output = %q, expected 'rotated'", out)
+	}
+	newToken := rotateToken(t, out, "bob")
+
+	// Alice still reads the secret.
+	got, err := sshRun(t, addr, alice.cfg, alice.ag, "get tv:shared/secret")
+	if err != nil {
+		t.Fatalf("alice get after rotate: %v (output: %q)", err, got)
+	}
+	if got != "mysecret" {
+		t.Errorf("alice secret after rotate = %q, want mysecret", got)
+	}
+
+	// Bob is locked out until he redeems the new token.
+	if _, err := sshRun(t, addr, bob.cfg, bob.ag, "get tv:shared/secret"); err == nil {
+		t.Error("bob should be locked out after rotate")
+	}
+
+	acceptOut, err := sshRun(t, addr, bob.cfg, bob.ag, "vault accept tv "+newToken)
+	if err != nil {
+		t.Fatalf("bob accept re-key token: %v (output: %q)", err, acceptOut)
+	}
+	got, err = sshRun(t, addr, bob.cfg, bob.ag, "get tv:shared/secret")
+	if err != nil {
+		t.Fatalf("bob get after re-accept: %v (output: %q)", err, got)
+	}
+	if got != "mysecret" {
+		t.Errorf("bob secret after re-accept = %q, want mysecret", got)
+	}
+}
+
+func TestVaultRotateCancelledOnMismatch(t *testing.T) {
+	addr, _, alice, bob := testServerSetupMultiUser(t)
+
+	sshRun(t, addr, alice.cfg, alice.ag, "vault create tv")
+	tokenOut, _ := sshRun(t, addr, alice.cfg, alice.ag, "vault invite tv bob")
+	sshRun(t, addr, bob.cfg, bob.ag, "vault accept tv "+strings.TrimSpace(tokenOut))
+	sshRunWithStdin(t, addr, alice.cfg, alice.ag, "set tv:shared/secret", "mysecret\n")
+
+	out, err := sshRunWithStdin(t, addr, alice.cfg, alice.ag, "vault rotate tv", "wrong-name\n")
+	if err != nil {
+		t.Fatalf("vault rotate mismatch: %v (output: %q)", err, out)
+	}
+	if !strings.Contains(out, "cancelled") {
+		t.Errorf("vault rotate output = %q, expected 'cancelled'", out)
+	}
+
+	// Bob retains access — nothing was rotated.
+	got, err := sshRun(t, addr, bob.cfg, bob.ag, "get tv:shared/secret")
+	if err != nil {
+		t.Fatalf("bob get after cancelled rotate: %v", err)
+	}
+	if got != "mysecret" {
+		t.Errorf("bob secret = %q, want mysecret", got)
+	}
+}
+
+func TestVaultRotateDeniedForMember(t *testing.T) {
+	addr, _, alice, bob := testServerSetupMultiUser(t)
+
+	sshRun(t, addr, alice.cfg, alice.ag, "vault create tv")
+	tokenOut, _ := sshRun(t, addr, alice.cfg, alice.ag, "vault invite tv bob")
+	sshRun(t, addr, bob.cfg, bob.ag, "vault accept tv "+strings.TrimSpace(tokenOut))
+
+	if _, err := sshRunWithStdin(t, addr, bob.cfg, bob.ag, "vault rotate tv", "tv\n"); err == nil {
+		t.Error("member should not be able to rotate")
+	}
+}
+
+func TestVaultRevokePrintsRotateHint(t *testing.T) {
+	addr, _, alice, bob := testServerSetupMultiUser(t)
+
+	sshRun(t, addr, alice.cfg, alice.ag, "vault create tv")
+	tokenOut, _ := sshRun(t, addr, alice.cfg, alice.ag, "vault invite tv bob")
+	sshRun(t, addr, bob.cfg, bob.ag, "vault accept tv "+strings.TrimSpace(tokenOut))
+
+	out, err := sshRun(t, addr, alice.cfg, alice.ag, "vault revoke tv bob")
+	if err != nil {
+		t.Fatalf("vault revoke: %v (output: %q)", err, out)
+	}
+	if !strings.Contains(out, "vault rotate tv") {
+		t.Errorf("revoke output = %q, expected hint recommending 'vault rotate tv'", out)
 	}
 }

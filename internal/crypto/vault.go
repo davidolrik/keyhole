@@ -68,6 +68,54 @@ func EncryptWithKey(key, plaintext []byte) ([]byte, error) {
 	return ciphertext, nil
 }
 
+// DecryptVaultSecret decrypts a vault secret, falling back to legacy (nil-salt)
+// key derivation if the salted key fails. On legacy fallback, re-encrypts with
+// the salted key and calls writeback to persist the upgrade.
+func DecryptVaultSecret(vaultKey []byte, path string, serverSecret, ciphertext []byte, writeback func([]byte) error) ([]byte, error) {
+	// Try salted derivation first
+	secretKey, err := DeriveVaultSecretKey(vaultKey, path, serverSecret)
+	if err != nil {
+		return nil, err
+	}
+	plaintext, err := DecryptWithKey(secretKey, ciphertext)
+	if err == nil {
+		// Perform equivalent work to the legacy fallback path below so that
+		// both paths take similar time, preventing timing side-channels that
+		// reveal which key derivation scheme was used.
+		dummyKey, _ := DeriveVaultSecretKeyLegacy(vaultKey, path)
+		if dummyKey != nil {
+			DecryptWithKey(dummyKey, ciphertext)
+			Zeroize(dummyKey)
+		}
+		Zeroize(secretKey)
+		return plaintext, nil
+	}
+
+	// Fall back to legacy (nil-salt) derivation
+	legacyKey, keyErr := DeriveVaultSecretKeyLegacy(vaultKey, path)
+	if keyErr != nil {
+		Zeroize(secretKey)
+		return nil, err
+	}
+	plaintext, legacyErr := DecryptWithKey(legacyKey, ciphertext)
+	Zeroize(legacyKey)
+	if legacyErr != nil {
+		Zeroize(secretKey)
+		return nil, err
+	}
+
+	// Re-encrypt with salted key and write back
+	if writeback != nil {
+		newCiphertext, encErr := EncryptWithKey(secretKey, plaintext)
+		if encErr == nil {
+			writeback(newCiphertext)
+		}
+	}
+	Zeroize(secretKey)
+
+	return plaintext, nil
+}
+
 // DecryptWithKey decrypts ciphertext with a symmetric AES-256-GCM key.
 func DecryptWithKey(key, ciphertext []byte) ([]byte, error) {
 	if len(ciphertext) < nonceSize {

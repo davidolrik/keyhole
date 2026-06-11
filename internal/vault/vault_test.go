@@ -17,6 +17,7 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 
+	"go.olrik.dev/keyhole/internal/crypto"
 	"go.olrik.dev/keyhole/internal/storage"
 	"go.olrik.dev/keyhole/internal/vault"
 )
@@ -959,5 +960,572 @@ func TestRevokeNonMemberFails(t *testing.T) {
 	err := mgr.Revoke("tv", "alice", "bob")
 	if err == nil {
 		t.Error("expected error revoking a non-member")
+	}
+}
+
+func TestAcceptAlreadyMemberWithoutInviteFails(t *testing.T) {
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+	aliceAg, alicePub := newTestAgent(t)
+	bobAg, bobPub := newTestAgent(t)
+
+	mgr := vault.NewManager(store, []byte("server-secret"))
+	if err := mgr.Create("tv", "alice", aliceAg, alicePub); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	token, err := mgr.Invite("tv", "alice", "bob", aliceAg, alicePub)
+	if err != nil {
+		t.Fatalf("Invite: %v", err)
+	}
+	if err := mgr.Accept("tv", "bob", token, bobAg, bobPub); err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+
+	// Bob is a member with a working key and no pending invite; a second
+	// Accept must fail regardless of the token.
+	if err := mgr.Accept("tv", "bob", token, bobAg, bobPub); err == nil {
+		t.Fatal("Accept with no pending invite should fail")
+	}
+}
+
+func TestInviteKeylessMemberPreservesRole(t *testing.T) {
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+	aliceAg, alicePub := newTestAgent(t)
+	bobAg, bobPub := newTestAgent(t)
+
+	mgr := vault.NewManager(store, []byte("server-secret"))
+	if err := mgr.Create("tv", "alice", aliceAg, alicePub); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	token, err := mgr.Invite("tv", "alice", "bob", aliceAg, alicePub)
+	if err != nil {
+		t.Fatalf("Invite: %v", err)
+	}
+	if err := mgr.Accept("tv", "bob", token, bobAg, bobPub); err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+	if err := mgr.Promote("tv", "alice", "bob"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+
+	// Bob loses his wrapped key (e.g. a rotation re-key token expired).
+	if err := store.DeleteVaultKey("tv", "bob"); err != nil {
+		t.Fatalf("DeleteVaultKey: %v", err)
+	}
+
+	token2, err := mgr.Invite("tv", "alice", "bob", aliceAg, alicePub)
+	if err != nil {
+		t.Fatalf("Invite key-less member: %v", err)
+	}
+	if err := mgr.Accept("tv", "bob", token2, bobAg, bobPub); err != nil {
+		t.Fatalf("Accept re-invite: %v", err)
+	}
+
+	members, err := mgr.Members("tv")
+	if err != nil {
+		t.Fatalf("Members: %v", err)
+	}
+	if members["bob"] != vault.RoleAdmin {
+		t.Errorf("bob role = %q, want admin (role must be preserved)", members["bob"])
+	}
+
+	// Bob's restored key must actually unwrap the vault key.
+	if _, err := mgr.VaultKey("tv", "bob", bobAg, bobPub); err != nil {
+		t.Errorf("VaultKey after re-accept: %v", err)
+	}
+}
+
+func TestInviteMemberWithKeyStillFails(t *testing.T) {
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+	aliceAg, alicePub := newTestAgent(t)
+	bobAg, bobPub := newTestAgent(t)
+
+	mgr := vault.NewManager(store, []byte("server-secret"))
+	if err := mgr.Create("tv", "alice", aliceAg, alicePub); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	token, err := mgr.Invite("tv", "alice", "bob", aliceAg, alicePub)
+	if err != nil {
+		t.Fatalf("Invite: %v", err)
+	}
+	if err := mgr.Accept("tv", "bob", token, bobAg, bobPub); err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+
+	if _, err := mgr.Invite("tv", "alice", "bob", aliceAg, alicePub); err == nil {
+		t.Fatal("Invite for a member with a working key should fail")
+	}
+}
+
+func TestInviteKeylessMemberOverwritesStalePending(t *testing.T) {
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+	aliceAg, alicePub := newTestAgent(t)
+	bobAg, bobPub := newTestAgent(t)
+
+	mgr := vault.NewManager(store, []byte("server-secret"))
+	if err := mgr.Create("tv", "alice", aliceAg, alicePub); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	token, err := mgr.Invite("tv", "alice", "bob", aliceAg, alicePub)
+	if err != nil {
+		t.Fatalf("Invite: %v", err)
+	}
+	if err := mgr.Accept("tv", "bob", token, bobAg, bobPub); err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+	if err := store.DeleteVaultKey("tv", "bob"); err != nil {
+		t.Fatalf("DeleteVaultKey: %v", err)
+	}
+
+	// First re-invite creates a pending invite; a second re-invite must
+	// replace it rather than being rejected (the first token may be lost).
+	stale, err := mgr.Invite("tv", "alice", "bob", aliceAg, alicePub)
+	if err != nil {
+		t.Fatalf("Invite (first re-invite): %v", err)
+	}
+	fresh, err := mgr.Invite("tv", "alice", "bob", aliceAg, alicePub)
+	if err != nil {
+		t.Fatalf("Invite (second re-invite): %v", err)
+	}
+
+	if err := mgr.Accept("tv", "bob", stale, bobAg, bobPub); err == nil {
+		t.Fatal("Accept with the replaced token should fail")
+	}
+	if err := mgr.Accept("tv", "bob", fresh, bobAg, bobPub); err != nil {
+		t.Fatalf("Accept with the fresh token: %v", err)
+	}
+}
+
+// writeVaultSecret encrypts plaintext under the vault's current key (as held
+// by the given user) and stores it, mirroring what the set handler does.
+func writeVaultSecret(t *testing.T, mgr *vault.Manager, store *storage.FileStore, serverSecret []byte, name, username string, ag agent.ExtendedAgent, pubKey ssh.PublicKey, path string, plaintext []byte) {
+	t.Helper()
+	vaultKey, err := mgr.VaultKey(name, username, ag, pubKey)
+	if err != nil {
+		t.Fatalf("VaultKey: %v", err)
+	}
+	secretKey, err := crypto.DeriveVaultSecretKey(vaultKey, path, serverSecret)
+	if err != nil {
+		t.Fatalf("DeriveVaultSecretKey: %v", err)
+	}
+	ciphertext, err := crypto.EncryptWithKey(secretKey, plaintext)
+	if err != nil {
+		t.Fatalf("EncryptWithKey: %v", err)
+	}
+	if err := store.WriteVaultSecret(name, path, ciphertext); err != nil {
+		t.Fatalf("WriteVaultSecret: %v", err)
+	}
+}
+
+// readVaultSecret decrypts a stored vault secret with the vault's current key
+// as held by the given user.
+func readVaultSecret(t *testing.T, mgr *vault.Manager, store *storage.FileStore, serverSecret []byte, name, username string, ag agent.ExtendedAgent, pubKey ssh.PublicKey, path string) ([]byte, error) {
+	t.Helper()
+	vaultKey, err := mgr.VaultKey(name, username, ag, pubKey)
+	if err != nil {
+		return nil, err
+	}
+	ciphertext, err := store.ReadVaultSecret(name, path)
+	if err != nil {
+		return nil, err
+	}
+	return crypto.DecryptVaultSecret(vaultKey, path, serverSecret, ciphertext, nil)
+}
+
+func TestRotateHappyPath(t *testing.T) {
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+	serverSecret := []byte("server-secret")
+	aliceAg, alicePub := newTestAgent(t)
+	bobAg, bobPub := newTestAgent(t)
+
+	mgr := vault.NewManager(store, serverSecret)
+	if err := mgr.Create("tv", "alice", aliceAg, alicePub); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	token, err := mgr.Invite("tv", "alice", "bob", aliceAg, alicePub)
+	if err != nil {
+		t.Fatalf("Invite: %v", err)
+	}
+	if err := mgr.Accept("tv", "bob", token, bobAg, bobPub); err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+
+	plaintext := []byte("db password")
+	writeVaultSecret(t, mgr, store, serverSecret, "tv", "alice", aliceAg, alicePub, "db/pass", plaintext)
+
+	oldKey, err := mgr.VaultKey("tv", "alice", aliceAg, alicePub)
+	if err != nil {
+		t.Fatalf("VaultKey before rotate: %v", err)
+	}
+
+	reinvites, err := mgr.Rotate("tv", "alice", aliceAg, alicePub)
+	if err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+
+	// Only bob needs a re-invite, with his role and a token.
+	if len(reinvites) != 1 || reinvites[0].User != "bob" {
+		t.Fatalf("reinvites = %+v, want exactly bob", reinvites)
+	}
+	if reinvites[0].Role != vault.RoleMember {
+		t.Errorf("bob reinvite role = %q, want member", reinvites[0].Role)
+	}
+	if reinvites[0].Token == "" {
+		t.Error("bob reinvite token is empty")
+	}
+
+	// The vault key must have changed and the rotator must still decrypt.
+	newKey, err := mgr.VaultKey("tv", "alice", aliceAg, alicePub)
+	if err != nil {
+		t.Fatalf("VaultKey after rotate: %v", err)
+	}
+	if bytes.Equal(oldKey, newKey) {
+		t.Fatal("vault key did not change")
+	}
+	got, err := readVaultSecret(t, mgr, store, serverSecret, "tv", "alice", aliceAg, alicePub, "db/pass")
+	if err != nil {
+		t.Fatalf("read secret after rotate: %v", err)
+	}
+	if !bytes.Equal(got, plaintext) {
+		t.Errorf("secret after rotate = %q, want %q", got, plaintext)
+	}
+
+	// The old vault key must not decrypt the re-encrypted secret.
+	ciphertext, err := store.ReadVaultSecret("tv", "db/pass")
+	if err != nil {
+		t.Fatalf("ReadVaultSecret: %v", err)
+	}
+	oldDerived, err := crypto.DeriveVaultSecretKey(oldKey, "db/pass", serverSecret)
+	if err != nil {
+		t.Fatalf("DeriveVaultSecretKey old: %v", err)
+	}
+	if _, err := crypto.DecryptWithKey(oldDerived, ciphertext); err == nil {
+		t.Error("old vault key still decrypts the rotated secret")
+	}
+	oldLegacy, err := crypto.DeriveVaultSecretKeyLegacy(oldKey, "db/pass")
+	if err != nil {
+		t.Fatalf("DeriveVaultSecretKeyLegacy old: %v", err)
+	}
+	if _, err := crypto.DecryptWithKey(oldLegacy, ciphertext); err == nil {
+		t.Error("old vault key (legacy derivation) still decrypts the rotated secret")
+	}
+
+	// Bob's wrapped key is gone until he redeems the new token.
+	if _, err := store.ReadVaultKey("tv", "bob"); err == nil {
+		t.Error("bob's wrapped key should be deleted by rotation")
+	}
+	if _, err := mgr.VaultKey("tv", "bob", bobAg, bobPub); err == nil {
+		t.Error("bob should not unwrap the vault key before re-accepting")
+	}
+
+	// Bob redeems the token, keeps his role, and can read the secret.
+	if err := mgr.Accept("tv", "bob", reinvites[0].Token, bobAg, bobPub); err != nil {
+		t.Fatalf("Accept re-key token: %v", err)
+	}
+	members, err := mgr.Members("tv")
+	if err != nil {
+		t.Fatalf("Members: %v", err)
+	}
+	if members["bob"] != vault.RoleMember {
+		t.Errorf("bob role after re-accept = %q, want member", members["bob"])
+	}
+	got, err = readVaultSecret(t, mgr, store, serverSecret, "tv", "bob", bobAg, bobPub, "db/pass")
+	if err != nil {
+		t.Fatalf("bob read secret after re-accept: %v", err)
+	}
+	if !bytes.Equal(got, plaintext) {
+		t.Errorf("bob secret = %q, want %q", got, plaintext)
+	}
+}
+
+func TestRotatePermissionDenied(t *testing.T) {
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+	serverSecret := []byte("server-secret")
+	aliceAg, alicePub := newTestAgent(t)
+	bobAg, bobPub := newTestAgent(t)
+	carolAg, carolPub := newTestAgent(t)
+
+	mgr := vault.NewManager(store, serverSecret)
+	if err := mgr.Create("tv", "alice", aliceAg, alicePub); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	token, err := mgr.Invite("tv", "alice", "bob", aliceAg, alicePub)
+	if err != nil {
+		t.Fatalf("Invite: %v", err)
+	}
+	if err := mgr.Accept("tv", "bob", token, bobAg, bobPub); err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+	plaintext := []byte("payload")
+	writeVaultSecret(t, mgr, store, serverSecret, "tv", "alice", aliceAg, alicePub, "p", plaintext)
+
+	if _, err := mgr.Rotate("tv", "bob", bobAg, bobPub); err == nil {
+		t.Error("member should not be able to rotate")
+	}
+	if _, err := mgr.Rotate("tv", "carol", carolAg, carolPub); err == nil {
+		t.Error("non-member should not be able to rotate")
+	}
+
+	// Nothing changed: both alice and bob still decrypt.
+	for _, u := range []struct {
+		name string
+		ag   agent.ExtendedAgent
+		pub  ssh.PublicKey
+	}{{"alice", aliceAg, alicePub}, {"bob", bobAg, bobPub}} {
+		got, err := readVaultSecret(t, mgr, store, serverSecret, "tv", u.name, u.ag, u.pub, "p")
+		if err != nil {
+			t.Errorf("%s read after denied rotate: %v", u.name, err)
+		} else if !bytes.Equal(got, plaintext) {
+			t.Errorf("%s secret = %q, want %q", u.name, got, plaintext)
+		}
+	}
+}
+
+func TestRotateReAcceptPreservesRoles(t *testing.T) {
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+	serverSecret := []byte("server-secret")
+	aliceAg, alicePub := newTestAgent(t)
+	bobAg, bobPub := newTestAgent(t)
+	carolAg, carolPub := newTestAgent(t)
+
+	mgr := vault.NewManager(store, serverSecret)
+	if err := mgr.Create("tv", "alice", aliceAg, alicePub); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	for _, u := range []struct {
+		name string
+		ag   agent.ExtendedAgent
+		pub  ssh.PublicKey
+	}{{"bob", bobAg, bobPub}, {"carol", carolAg, carolPub}} {
+		token, err := mgr.Invite("tv", "alice", u.name, aliceAg, alicePub)
+		if err != nil {
+			t.Fatalf("Invite %s: %v", u.name, err)
+		}
+		if err := mgr.Accept("tv", u.name, token, u.ag, u.pub); err != nil {
+			t.Fatalf("Accept %s: %v", u.name, err)
+		}
+	}
+	if err := mgr.Promote("tv", "alice", "bob"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+
+	// Bob (admin) rotates; the owner and a member must re-accept.
+	reinvites, err := mgr.Rotate("tv", "bob", bobAg, bobPub)
+	if err != nil {
+		t.Fatalf("Rotate by admin: %v", err)
+	}
+	tokens := map[string]string{}
+	roles := map[string]vault.Role{}
+	for _, r := range reinvites {
+		tokens[r.User] = r.Token
+		roles[r.User] = r.Role
+	}
+	if roles["alice"] != vault.RoleOwner || roles["carol"] != vault.RoleMember {
+		t.Fatalf("reinvite roles = %v, want alice owner, carol member", roles)
+	}
+
+	if err := mgr.Accept("tv", "alice", tokens["alice"], aliceAg, alicePub); err != nil {
+		t.Fatalf("owner re-accept: %v", err)
+	}
+	if err := mgr.Accept("tv", "carol", tokens["carol"], carolAg, carolPub); err != nil {
+		t.Fatalf("member re-accept: %v", err)
+	}
+
+	members, err := mgr.Members("tv")
+	if err != nil {
+		t.Fatalf("Members: %v", err)
+	}
+	if members["alice"] != vault.RoleOwner {
+		t.Errorf("alice role = %q, want owner", members["alice"])
+	}
+	if members["bob"] != vault.RoleAdmin {
+		t.Errorf("bob role = %q, want admin", members["bob"])
+	}
+	if members["carol"] != vault.RoleMember {
+		t.Errorf("carol role = %q, want member", members["carol"])
+	}
+
+	// The re-accepted owner retains owner powers.
+	if err := mgr.Destroy("tv", "alice"); err != nil {
+		t.Errorf("owner Destroy after re-accept: %v", err)
+	}
+}
+
+func TestRotateAfterRevokeLocksOut(t *testing.T) {
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+	serverSecret := []byte("server-secret")
+	aliceAg, alicePub := newTestAgent(t)
+	bobAg, bobPub := newTestAgent(t)
+
+	mgr := vault.NewManager(store, serverSecret)
+	if err := mgr.Create("tv", "alice", aliceAg, alicePub); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	token, err := mgr.Invite("tv", "alice", "bob", aliceAg, alicePub)
+	if err != nil {
+		t.Fatalf("Invite: %v", err)
+	}
+	if err := mgr.Accept("tv", "bob", token, bobAg, bobPub); err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+	plaintext := []byte("payload")
+	writeVaultSecret(t, mgr, store, serverSecret, "tv", "alice", aliceAg, alicePub, "p", plaintext)
+
+	// Bob saves the vault key while he legitimately has access.
+	stolenKey, err := mgr.VaultKey("tv", "bob", bobAg, bobPub)
+	if err != nil {
+		t.Fatalf("VaultKey bob: %v", err)
+	}
+
+	if err := mgr.Revoke("tv", "alice", "bob"); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+	reinvites, err := mgr.Rotate("tv", "alice", aliceAg, alicePub)
+	if err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	if len(reinvites) != 0 {
+		t.Errorf("reinvites = %+v, want none (sole remaining member rotated)", reinvites)
+	}
+
+	// The revoked member's saved key must not decrypt the rotated secret.
+	ciphertext, err := store.ReadVaultSecret("tv", "p")
+	if err != nil {
+		t.Fatalf("ReadVaultSecret: %v", err)
+	}
+	if _, err := crypto.DecryptVaultSecret(stolenKey, "p", serverSecret, ciphertext, nil); err == nil {
+		t.Error("revoked member's saved vault key still decrypts the rotated secret")
+	}
+	if _, err := store.ReadPendingInvite("tv", "bob"); err == nil {
+		t.Error("revoked member should not receive a re-invite")
+	}
+}
+
+func TestRotateRegeneratesPendingInvites(t *testing.T) {
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+	serverSecret := []byte("server-secret")
+	aliceAg, alicePub := newTestAgent(t)
+	carolAg, carolPub := newTestAgent(t)
+
+	mgr := vault.NewManager(store, serverSecret)
+	if err := mgr.Create("tv", "alice", aliceAg, alicePub); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	oldToken, err := mgr.Invite("tv", "alice", "carol", aliceAg, alicePub)
+	if err != nil {
+		t.Fatalf("Invite: %v", err)
+	}
+
+	reinvites, err := mgr.Rotate("tv", "alice", aliceAg, alicePub)
+	if err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	if len(reinvites) != 1 || reinvites[0].User != "carol" {
+		t.Fatalf("reinvites = %+v, want exactly carol", reinvites)
+	}
+	if reinvites[0].Role != vault.Role("") {
+		t.Errorf("pending invitee role = %q, want empty", reinvites[0].Role)
+	}
+
+	// The pre-rotation token is dead; the regenerated one works.
+	if err := mgr.Accept("tv", "carol", oldToken, carolAg, carolPub); err == nil {
+		t.Fatal("pre-rotation invite token should be invalid")
+	}
+	if err := mgr.Accept("tv", "carol", reinvites[0].Token, carolAg, carolPub); err != nil {
+		t.Fatalf("Accept regenerated token: %v", err)
+	}
+	members, err := mgr.Members("tv")
+	if err != nil {
+		t.Fatalf("Members: %v", err)
+	}
+	if members["carol"] != vault.RoleMember {
+		t.Errorf("carol role = %q, want member", members["carol"])
+	}
+}
+
+func TestRotateZeroSecrets(t *testing.T) {
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+	serverSecret := []byte("server-secret")
+	aliceAg, alicePub := newTestAgent(t)
+
+	mgr := vault.NewManager(store, serverSecret)
+	if err := mgr.Create("tv", "alice", aliceAg, alicePub); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	oldKey, err := mgr.VaultKey("tv", "alice", aliceAg, alicePub)
+	if err != nil {
+		t.Fatalf("VaultKey: %v", err)
+	}
+	reinvites, err := mgr.Rotate("tv", "alice", aliceAg, alicePub)
+	if err != nil {
+		t.Fatalf("Rotate empty vault: %v", err)
+	}
+	if len(reinvites) != 0 {
+		t.Errorf("reinvites = %+v, want none", reinvites)
+	}
+	newKey, err := mgr.VaultKey("tv", "alice", aliceAg, alicePub)
+	if err != nil {
+		t.Fatalf("VaultKey after rotate: %v", err)
+	}
+	if bytes.Equal(oldKey, newKey) {
+		t.Error("vault key did not change")
+	}
+}
+
+func TestRotateRecoversPreCommitCrash(t *testing.T) {
+	dir := t.TempDir()
+	store := storage.NewFileStore(dir)
+	serverSecret := []byte("server-secret")
+	aliceAg, alicePub := newTestAgent(t)
+
+	mgr := vault.NewManager(store, serverSecret)
+	if err := mgr.Create("tv", "alice", aliceAg, alicePub); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	plaintext := []byte("payload")
+	writeVaultSecret(t, mgr, store, serverSecret, "tv", "alice", aliceAg, alicePub, "p", plaintext)
+
+	// Hand-craft the state of a rotation that crashed before its commit
+	// point: a staged wrapped key plus partial staged secrets.
+	if err := store.StageVaultKey("tv", "alice", []byte("garbage-uncommitted-key")); err != nil {
+		t.Fatalf("StageVaultKey: %v", err)
+	}
+	if err := store.BeginVaultSecretsStaging("tv"); err != nil {
+		t.Fatalf("BeginVaultSecretsStaging: %v", err)
+	}
+	if err := store.StageVaultSecret("tv", "p", []byte("garbage-partial-secret")); err != nil {
+		t.Fatalf("StageVaultSecret: %v", err)
+	}
+
+	// Rotation discards the stale staging and completes normally.
+	if _, err := mgr.Rotate("tv", "alice", aliceAg, alicePub); err != nil {
+		t.Fatalf("Rotate with stale staging: %v", err)
+	}
+	got, err := readVaultSecret(t, mgr, store, serverSecret, "tv", "alice", aliceAg, alicePub, "p")
+	if err != nil {
+		t.Fatalf("read after recovery rotate: %v", err)
+	}
+	if !bytes.Equal(got, plaintext) {
+		t.Errorf("secret = %q, want %q", got, plaintext)
+	}
+	staged, err := store.ListStagedVaultKeys("tv")
+	if err != nil {
+		t.Fatalf("ListStagedVaultKeys: %v", err)
+	}
+	if len(staged) != 0 {
+		t.Errorf("staged keys = %v, want none", staged)
+	}
+	if store.HasStagedVaultSecrets("tv") {
+		t.Error("staging dir should be cleaned up")
 	}
 }

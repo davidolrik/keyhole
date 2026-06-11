@@ -187,3 +187,107 @@ func TestDecryptPersonalRejectsTamperedCiphertext(t *testing.T) {
 		t.Error("expected error when decrypting tampered ciphertext")
 	}
 }
+
+func TestDecryptVaultSecretSalted(t *testing.T) {
+	vaultKey := make([]byte, 512)
+	for i := range vaultKey {
+		vaultKey[i] = byte(i % 256)
+	}
+	serverSecret := []byte("server-secret")
+	plaintext := []byte("vault secret value")
+
+	key, err := crypto.DeriveVaultSecretKey(vaultKey, "foo/bar", serverSecret)
+	if err != nil {
+		t.Fatalf("DeriveVaultSecretKey: %v", err)
+	}
+	ciphertext, err := crypto.EncryptWithKey(key, plaintext)
+	if err != nil {
+		t.Fatalf("EncryptWithKey: %v", err)
+	}
+
+	writebackCalled := false
+	got, err := crypto.DecryptVaultSecret(vaultKey, "foo/bar", serverSecret, ciphertext, func([]byte) error {
+		writebackCalled = true
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DecryptVaultSecret: %v", err)
+	}
+	if !bytes.Equal(got, plaintext) {
+		t.Errorf("plaintext = %q, want %q", got, plaintext)
+	}
+	if writebackCalled {
+		t.Error("writeback should not be called for salted ciphertext")
+	}
+}
+
+func TestDecryptVaultSecretLegacyFallbackUpgrades(t *testing.T) {
+	vaultKey := make([]byte, 512)
+	for i := range vaultKey {
+		vaultKey[i] = byte(i % 256)
+	}
+	serverSecret := []byte("server-secret")
+	plaintext := []byte("legacy vault secret")
+
+	legacyKey, err := crypto.DeriveVaultSecretKeyLegacy(vaultKey, "foo/bar")
+	if err != nil {
+		t.Fatalf("DeriveVaultSecretKeyLegacy: %v", err)
+	}
+	ciphertext, err := crypto.EncryptWithKey(legacyKey, plaintext)
+	if err != nil {
+		t.Fatalf("EncryptWithKey: %v", err)
+	}
+
+	var upgraded []byte
+	got, err := crypto.DecryptVaultSecret(vaultKey, "foo/bar", serverSecret, ciphertext, func(ct []byte) error {
+		upgraded = ct
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DecryptVaultSecret legacy: %v", err)
+	}
+	if !bytes.Equal(got, plaintext) {
+		t.Errorf("plaintext = %q, want %q", got, plaintext)
+	}
+	if upgraded == nil {
+		t.Fatal("writeback should be called to upgrade legacy ciphertext")
+	}
+
+	// The upgraded ciphertext must decrypt with the salted key.
+	saltedKey, err := crypto.DeriveVaultSecretKey(vaultKey, "foo/bar", serverSecret)
+	if err != nil {
+		t.Fatalf("DeriveVaultSecretKey: %v", err)
+	}
+	got2, err := crypto.DecryptWithKey(saltedKey, upgraded)
+	if err != nil {
+		t.Fatalf("DecryptWithKey upgraded: %v", err)
+	}
+	if !bytes.Equal(got2, plaintext) {
+		t.Errorf("upgraded plaintext = %q, want %q", got2, plaintext)
+	}
+}
+
+func TestDecryptVaultSecretNilWriteback(t *testing.T) {
+	vaultKey := make([]byte, 512)
+	for i := range vaultKey {
+		vaultKey[i] = byte(i % 256)
+	}
+	plaintext := []byte("legacy without writeback")
+
+	legacyKey, err := crypto.DeriveVaultSecretKeyLegacy(vaultKey, "foo/bar")
+	if err != nil {
+		t.Fatalf("DeriveVaultSecretKeyLegacy: %v", err)
+	}
+	ciphertext, err := crypto.EncryptWithKey(legacyKey, plaintext)
+	if err != nil {
+		t.Fatalf("EncryptWithKey: %v", err)
+	}
+
+	got, err := crypto.DecryptVaultSecret(vaultKey, "foo/bar", []byte("server-secret"), ciphertext, nil)
+	if err != nil {
+		t.Fatalf("DecryptVaultSecret nil writeback: %v", err)
+	}
+	if !bytes.Equal(got, plaintext) {
+		t.Errorf("plaintext = %q, want %q", got, plaintext)
+	}
+}
