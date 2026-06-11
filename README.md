@@ -17,7 +17,7 @@ Decrypting any secret requires two independent factors:
 | Your SSH private key | Your machine (via agent) |
 | The server secret    | The keyhole server       |
 
-Neither is sufficient on its own. A compromised server exposes only ciphertext; a stolen SSH key is useless without the server secret.
+Neither is sufficient on its own. A leaked backup or stolen disk exposes only ciphertext; a stolen SSH key is useless without the server secret. An _actively_ compromised server is outside this protection — it handles plaintext during operations — so run keyhole on a host you trust (see [Security notes](#security-notes)).
 
 ### Encryption scheme
 
@@ -113,11 +113,11 @@ Configuration is resolved in precedence order: **defaults < config file < enviro
 
 ### Environment variables
 
-| Variable          | Description                                              |
-| ----------------- | -------------------------------------------------------- |
-| `KEYHOLE_LISTEN`  | Address to listen on                                     |
-| `KEYHOLE_DATA_DIR`| Data directory                                           |
-| `KEYHOLE_ADMINS`  | Comma-separated list of admin usernames                  |
+| Variable           | Description                             |
+| ------------------ | --------------------------------------- |
+| `KEYHOLE_LISTEN`   | Address to listen on                    |
+| `KEYHOLE_DATA_DIR` | Data directory                          |
+| `KEYHOLE_ADMINS`   | Comma-separated list of admin usernames |
 
 > **Deprecated:** `KEYHOLE_SERVER_SECRET` is deprecated and will be removed in a future release. Environment variables are visible through `/proc`, `ps`, and are inherited by child processes. Use `server_secret` in your HCL config file or let keyhole auto-generate it.
 
@@ -153,47 +153,48 @@ ssh [-A] <user>@<host> [-p <port>] <command> [args]
 
 #### Personal secrets
 
-| Command           | Description                                      |
-| ----------------- | ------------------------------------------------ |
-| `get <path>`      | Decrypt and print a secret                       |
-| `set <path>`      | Encrypt and store a secret                       |
-| `del <path>`      | Delete a secret (alias: `delete`)                |
-| `list [prefix]`   | List secrets (alias: `ls`)                       |
-| `move <src> <dst>`| Move a secret between paths or vaults            |
+| Command            | Description                           |
+| ------------------ | ------------------------------------- |
+| `get <path>`       | Decrypt and print a secret            |
+| `set <path>`       | Encrypt and store a secret            |
+| `del <path>`       | Delete a secret (alias: `delete`)     |
+| `list [prefix]`    | List secrets (alias: `ls`)            |
+| `move <src> <dst>` | Move a secret between paths or vaults |
 
 #### Vault secrets
 
 Use colon syntax to target a vault: `vault:path`.
 
-| Command                    | Description                       |
-| -------------------------- | --------------------------------- |
-| `get <vault>:<path>`       | Decrypt a vault secret            |
-| `set <vault>:<path>`       | Encrypt a vault secret            |
-| `del <vault>:<path>`       | Delete a vault secret             |
-| `list <vault>:[prefix]`    | List vault secrets                |
+| Command                 | Description            |
+| ----------------------- | ---------------------- |
+| `get <vault>:<path>`    | Decrypt a vault secret |
+| `set <vault>:<path>`    | Encrypt a vault secret |
+| `del <vault>:<path>`    | Delete a vault secret  |
+| `list <vault>:[prefix]` | List vault secrets     |
 
 #### Vault management
 
-| Command                         | Description                                           |
-| ------------------------------- | ----------------------------------------------------- |
-| `vault create <name>`           | Create a vault (you become owner)                     |
-| `vault invite <name> <user>`    | Invite a user to a vault (admin/owner)                |
-| `vault accept <name> <token>`   | Accept a vault invitation                             |
-| `vault promote <name> <user>`   | Promote a member to admin (admin/owner)               |
-| `vault demote <name> <user>`    | Demote an admin to member (admin/owner)               |
-| `vault revoke <name> <user>`    | Remove a user from a vault (admin/owner)              |
-| `vault members <name>`          | List vault members and roles                          |
-| `vault destroy <name>`          | Permanently destroy a vault (owner only)              |
+| Command                       | Description                                           |
+| ----------------------------- | ----------------------------------------------------- |
+| `vault create <name>`         | Create a vault (you become owner)                     |
+| `vault invite <name> <user>`  | Invite a user to a vault (admin/owner)                |
+| `vault accept <name> <token>` | Accept a vault invitation                             |
+| `vault promote <name> <user>` | Promote a member to admin (admin/owner)               |
+| `vault demote <name> <user>`  | Demote an admin to member (admin/owner)               |
+| `vault revoke <name> <user>`  | Remove a user from a vault (admin/owner)              |
+| `vault rotate <name>`         | Rotate the vault key, re-invite members (admin/owner) |
+| `vault members <name>`        | List vault members and roles                          |
+| `vault destroy <name>`        | Permanently destroy a vault (owner only)              |
 
 #### Administration
 
-| Command           | Description                                      |
-| ----------------- | ------------------------------------------------ |
-| `invite`          | Generate a single-use invite code _(admin only)_ |
-| `register <code>` | Register your SSH key                            |
-| `help`            | Show usage                                       |
+| Command           | Description                                        |
+| ----------------- | -------------------------------------------------- |
+| `invite`          | Generate a single-use invite code **(admin only)** |
+| `register <code>` | Register your SSH key                              |
+| `help`            | Show usage                                         |
 
-`get`, `set`, `del`, and `move` require SSH agent forwarding (`-A`).
+`get`, `set`, `del`, `move`, and the vault key operations (`vault create`, `vault invite`, `vault accept`, `vault rotate`) require SSH agent forwarding (`-A`).
 
 ### Storing and retrieving secrets
 
@@ -246,16 +247,21 @@ ssh -A alice@keys.example.com vault create team
 
 # Invite a colleague
 ssh -A alice@keys.example.com vault invite team bob
-# → vault invite token: kh_v_...
+# → 3f9ab2c1d4e5...   (64-character invite token)
 
 # Bob accepts the invitation
-ssh -A bob@keys.example.com vault accept team kh_v_...
+ssh -A bob@keys.example.com vault accept team 3f9ab2c1d4e5...
 
 # Store a secret in the vault
 ssh -A alice@keys.example.com set team:deploy/api-key
 
 # Bob retrieves it
 ssh -A bob@keys.example.com get team:deploy/api-key
+
+# After revoking someone, rotate the vault key to lock them out cryptographically
+ssh -A alice@keys.example.com vault revoke team bob
+ssh -A alice@keys.example.com vault rotate team
+# → prints a fresh invite token per remaining member; deliver them out-of-band
 ```
 
 ### Listing
@@ -369,12 +375,14 @@ The log is append-only and survives server restarts.
 
 ## Security notes
 
+- **The server is trusted.** Encryption at rest protects against leaked backups and stolen disks, not against a malicious server: the server handles plaintext in memory during every `get`/`set`, and agent forwarding lets it request signatures from your agent for the duration of a session. Run keyhole on a host you trust, and consider `ssh-add -c` so your agent confirms each signature request.
 - **Ed25519 only.** RSA and ECDSA keys are rejected at authentication. Ed25519 signatures are deterministic, which is required for reproducible key derivation.
-- **Path isolation.** Secrets are namespaced per user; one user cannot access another's secrets. Paths containing `..`, `.`, or any component starting with `.` are rejected.
+- **Path isolation.** Secrets are namespaced per user; one user cannot access another's secrets. Paths containing `..`, `.`, or any component starting with `.` are rejected, along with control characters and invalid UTF-8 (preventing terminal escape injection via shared vault listings).
 - **Secret size limit.** Secrets are capped at 64 KB.
 - **Agent required for get/set.** If the SSH agent is not forwarded, the server returns an error immediately rather than hanging.
 - **No shell.** The server accepts only structured commands; there is no shell access.
 - **Vault key wrapping.** Vault keys are individually wrapped per member using their SSH agent signature, so revoking a member does not require re-encrypting all vault secrets.
+- **Revocation vs. rotation.** `vault revoke` removes access immediately; `vault rotate` additionally re-encrypts the vault under a fresh key, so a revoked member who saved the old key cannot decrypt ciphertexts they obtain later (e.g. from a leaked backup).
 - **Two-phase vault invite.** Invite tokens wrap the vault key with a temporary HKDF-derived key; on accept, the vault key is re-wrapped with the member's agent key. Vault invites expire after 72 hours.
 - **Server secret backup.** Store `server_secret` somewhere safe and separate from the data directory. Without it, every stored secret is permanently inaccessible. The server secret must be at least 64 characters; the server will refuse to start with a shorter value.
 

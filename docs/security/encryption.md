@@ -76,4 +76,10 @@ This two-phase invite design means:
 1. **Invite**: the vault key is wrapped with an HKDF-derived key from the invite token. The HKDF info parameter includes the vault name and target username for domain separation, preventing cross-vault token reuse.
 2. **Accept**: the user decrypts with the token, then re-wraps the vault key with their agent-derived key. Vault invites expire after 72 hours.
 
-Revoking a member removes their wrapped key — no vault secrets need to be re-encrypted.
+Revoking a member removes their wrapped key — no vault secrets need to be re-encrypted. Rotating the key afterwards (below) also retires the key the revoked member may have saved.
+
+## Vault key rotation
+
+`vault rotate` generates a fresh 512-byte vault key, re-encrypts every vault secret under it, and re-wraps the new key for the rotator. Other members' agents are not available to the server while they are offline, so they cannot be silently re-keyed: each remaining member and pending invitee receives a fresh invite token (using the same token-wrapping scheme as an invite), and their roles are preserved when they re-accept.
+
+Rotation is crash-safe. The new wrapped key and the re-encrypted secrets are staged first, then committed with a single atomic rename; an interrupted rotation is rolled back (before the commit) or rolled forward (after it) by the next `vault rotate`. At no intermediate point can a retired key decrypt post-rotation ciphertexts.

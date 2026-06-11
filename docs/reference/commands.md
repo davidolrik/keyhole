@@ -4,7 +4,7 @@
 ssh [-A] <user>@<host> [-p <port>] <command> [args]
 ```
 
-`get`, `set`, `del`, and `move` require SSH agent forwarding (`-A`).
+`get`, `set`, `del`, `move`, and the vault key operations (`vault create`, `vault invite`, `vault accept`, `vault rotate`) require SSH agent forwarding (`-A`).
 
 ## Personal secrets
 
@@ -37,6 +37,7 @@ Use colon syntax to target a vault: `vault:path`.
 | `vault promote <name> <user>`   | Promote a member to admin (admin/owner) |
 | `vault demote <name> <user>`    | Demote an admin to member (admin/owner) |
 | `vault revoke <name> <user>`    | Remove a user from a vault (admin/owner)|
+| `vault rotate <name>`           | Rotate the vault key and re-encrypt all secrets; prints fresh invite tokens for the other members (admin/owner)|
 | `vault members <name>`          | List vault members and roles            |
 | `vault destroy <name>`          | Permanently destroy a vault (owner only)|
 

@@ -27,6 +27,7 @@ In addition to connection, authentication, and command events, the following ope
 | `vault_promote` | Member promoted to admin            |
 | `vault_demote`  | Admin demoted to member             |
 | `vault_revoke`  | User revoked from a vault           |
+| `vault_rotate`  | Vault key rotated (`reinvited` lists the users issued fresh tokens; the tokens themselves are never logged) |
 | `vault_destroy` | Vault destroyed                     |
 
 Vault operations that are denied (e.g. a non-member attempting to read a vault secret) are logged as `vault_<op>_denied` at `WARN` level with a `reason` field.
