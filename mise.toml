@@ -1,5 +1,6 @@
 [tools]
-go = "1.26.1"
+go = "1.27.5"
+"go:golang.org/x/vuln/cmd/govulncheck" = "latest"
 node = "latest"
 prek = "latest"
 

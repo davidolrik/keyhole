@@ -388,6 +388,6 @@ The log is append-only and survives server restarts.
 
 ## Requirements
 
-- Go 1.26+
+- Go 1.27+
 - An Ed25519 SSH key (`ssh-keygen -t ed25519`)
 - `ssh-agent` running and loaded with your key (`ssh-add`)
