@@ -16,14 +16,26 @@ services:
       - "2222:2222"
     volumes:
       - ./data:/data
+      - ./secret/server_secret:/run/secrets/server_secret:ro
     environment:
       - KEYHOLE_LISTEN=:2222
       - KEYHOLE_DATA_DIR=/data
       - KEYHOLE_ADMINS=alice
+      - KEYHOLE_SERVER_SECRET_FILE=/run/secrets/server_secret
 ```
 
+Create the secret file on the host before the first start — keyhole never generates it, and Docker creates an empty directory in place of a missing bind-mounted file:
+
+```sh
+mkdir -p secret
+openssl rand -hex 32 > secret/server_secret
+chmod 600 secret/server_secret
+```
+
+Keep `./secret` out of the backups of `./data` and back it up separately. See [server secret file](/guide/configuration#server-secret-file).
+
 ::: warning
-Do **not** pass the server secret via `KEYHOLE_SERVER_SECRET`. This environment variable is deprecated — environment variables are visible through `/proc`, `ps`, and are inherited by child processes. Let keyhole auto-generate the secret file on first run, or mount an HCL config file with `server_secret` set.
+Do **not** pass the server secret via `KEYHOLE_SERVER_SECRET`. This environment variable is deprecated — environment variables are visible through `/proc`, `ps`, and are inherited by child processes. Mount the secret as a file and point `KEYHOLE_SERVER_SECRET_FILE` at it, as shown above.
 :::
 
 ## First run
@@ -31,7 +43,7 @@ Do **not** pass the server secret via `KEYHOLE_SERVER_SECRET`. This environment 
 On first start keyhole generates and persists:
 
 - `host_key` — Ed25519 SSH host key (fingerprint logged on startup)
-- `server_secret` — 64-character alphanumeric string (minimum 64 characters required; the server will refuse to start with a shorter secret)
+- `server_secret` — 64-character alphanumeric string (minimum 64 characters required; the server will refuse to start with a shorter secret). Not generated when `server_secret_file` is set.
 
 ::: warning
 **Back up `server_secret`.** Losing it makes all stored secrets permanently unrecoverable.

@@ -10,6 +10,18 @@ Encryption at rest protects stored secrets when the data directory leaks — a s
 
 Run keyhole only on a host you trust. Consider loading your key with `ssh-add -c`, so your agent asks for confirmation on every signature request.
 
+## Threat model: quantum computers
+
+keyhole is partly, not fully, safe against an attacker who records data today and later gains access to a cryptographically relevant quantum computer.
+
+- **Transport.** The server offers the hybrid post-quantum key exchange `mlkem768x25519-sha256` and prefers it. Clients that support it (OpenSSH 9.9 and later) get sessions that cannot be decrypted later from a recording. Older clients fall back to a classical key exchange, and their recorded sessions — including any secrets read or written in them — could be decrypted by a future quantum computer.
+- **Symmetric encryption.** AES-256-GCM, HKDF-SHA256, the random vault keys and the invite tokens are not meaningfully weakened by quantum computers.
+- **Keys derived from Ed25519 signatures.** Personal secret keys and each member's wrapped copy of a vault key are derived from an Ed25519 signature. A quantum computer can recover an Ed25519 private key from its public key, and public keys are stored in the data directory. An attacker holding a copy of the data directory **and** the server secret could then recreate the signatures and decrypt every secret, without ever touching a user's SSH agent.
+
+The server secret is what stands between a leaked data directory and that attack: it is mixed into every signed challenge and used as the HKDF salt, so without it the keys cannot be derived even with the private key in hand. This is the main reason to keep the secret out of the data directory with [`server_secret_file`](/guide/configuration#server-secret-file) — a data directory copied today, together with its secret, stays decryptable in the future.
+
+Switching to a post-quantum SSH key does not fix this. OpenSSH 10.6 and later support the post-quantum key type `ssh-mldsa44-ed25519`, but its signatures are randomized: signing the same challenge twice gives two different signatures, so they cannot be used to derive a stable encryption key — the same reason RSA keys are rejected. A stronger fix would need a key-derivation design that does not depend on signatures at all.
+
 ## Ed25519 only
 
 RSA and ECDSA keys are rejected at authentication. Ed25519 signatures are deterministic, which is required for reproducible key derivation. RSA signatures are probabilistic — the same input produces different signatures each time — so they cannot be used to derive stable encryption keys.
@@ -61,6 +73,10 @@ The server secret must be at least 64 characters. The server will refuse to star
 ::: warning DEPRECATED
 `KEYHOLE_SERVER_SECRET` is deprecated and will be removed in a future release. Environment variables are visible through `/proc`, `ps`, and are inherited by child processes. Use the `server_secret` field in your HCL config file (with `0600` permissions) or let keyhole auto-generate the secret file in the data directory instead.
 :::
+
+By default the secret is generated inside the data directory, so anyone who obtains a copy of the data directory — a backup, a snapshot, a stolen volume — obtains the secret too. Set [`server_secret_file`](/guide/configuration#server-secret-file) to keep it on storage that is stored and backed up separately from the data. keyhole logs a warning at startup while the secret lives inside the data directory.
+
+Separating the secret protects copies of the data directory. It does not protect against an attacker with root access to the running host, who can read both.
 
 ::: danger
 Store `server_secret` somewhere safe and separate from the data directory. Without it, every stored secret is permanently inaccessible.

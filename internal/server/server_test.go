@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -2540,5 +2541,211 @@ func TestRegisterRejectsEmptyInviteFile(t *testing.T) {
 	bob := newTestUser(t, "bob")
 	if out, err := sshRunWithStdin(t, addr, bob.cfg, nil, "register "+code, "y\n"); err == nil {
 		t.Fatalf("register with empty invite file should fail (output: %q)", out)
+	}
+}
+
+// captureLog redirects the standard logger into a buffer for the duration of the test.
+func captureLog(t *testing.T) *syncBuffer {
+	t.Helper()
+	buf := &syncBuffer{}
+	log.SetOutput(buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	return buf
+}
+
+// writeSecretFile writes a valid server secret to a file outside any data directory
+// and returns its path.
+func writeSecretFile(t *testing.T, secret string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "server_secret")
+	if err := os.WriteFile(path, []byte(secret), 0600); err != nil {
+		t.Fatalf("write secret file: %v", err)
+	}
+	return path
+}
+
+// startServer starts a server for cfg with alice registered and returns its address.
+func startServer(t *testing.T, cfg server.Config, alice *testUser) string {
+	t.Helper()
+	srv, err := server.New(cfg)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	if err := srv.AddUserKey("alice", alice.sshPub); err != nil {
+		t.Fatalf("AddUserKey alice: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	go srv.Serve(ln)
+	t.Cleanup(func() { ln.Close() })
+	time.Sleep(10 * time.Millisecond)
+	return ln.Addr().String()
+}
+
+func TestServerSecretFileMigrationKeepsSecretsReadable(t *testing.T) {
+	dataDir := testDataDir(t)
+	alice := newTestUser(t, "alice")
+
+	// First run: the secret is auto-generated inside the data directory.
+	addr := startServer(t, server.Config{DataDir: dataDir, Admins: []string{"alice"}}, alice)
+	if _, err := sshRunWithStdin(t, addr, alice.cfg, alice.ag, "set account/github", "hunter2"); err != nil {
+		t.Fatalf("set: %v", err)
+	}
+
+	// Migrate: move the secret out of the data directory.
+	secretFile := filepath.Join(t.TempDir(), "server_secret")
+	if err := os.Rename(filepath.Join(dataDir, "server_secret"), secretFile); err != nil {
+		t.Fatalf("move secret: %v", err)
+	}
+
+	addr = startServer(t, server.Config{DataDir: dataDir, Admins: []string{"alice"}, ServerSecretFile: secretFile}, alice)
+	got, err := sshRun(t, addr, alice.cfg, alice.ag, "get account/github")
+	if err != nil {
+		t.Fatalf("get after migration: %v (output: %q)", err, got)
+	}
+	if strings.TrimSpace(got) != "hunter2" {
+		t.Errorf("get after migration = %q, want %q", got, "hunter2")
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "server_secret")); !os.IsNotExist(err) {
+		t.Errorf("server_secret must not be recreated in the data directory, stat err = %v", err)
+	}
+}
+
+func TestServerSecretFileAndInlineSecretRejected(t *testing.T) {
+	cfg := server.Config{
+		DataDir:          testDataDir(t),
+		ServerSecret:     []byte(strings.Repeat("a", 64)),
+		ServerSecretFile: writeSecretFile(t, strings.Repeat("b", 64)),
+	}
+	_, err := server.New(cfg)
+	if err == nil {
+		t.Fatal("expected error when both server_secret and server_secret_file are set")
+	}
+	if !strings.Contains(err.Error(), "both") {
+		t.Errorf("error = %q, expected message about both being set", err)
+	}
+}
+
+func TestServerSecretFileMissingRejectedAndNeverGenerated(t *testing.T) {
+	dataDir := testDataDir(t)
+	secretFile := filepath.Join(t.TempDir(), "server_secret")
+
+	_, err := server.New(server.Config{DataDir: dataDir, ServerSecretFile: secretFile})
+	if err == nil {
+		t.Fatal("expected error for missing server secret file")
+	}
+	if !strings.Contains(err.Error(), "does not exist") {
+		t.Errorf("error = %q, expected message about the file not existing", err)
+	}
+	if _, err := os.Stat(secretFile); !os.IsNotExist(err) {
+		t.Errorf("secret must not be generated at %s, stat err = %v", secretFile, err)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "server_secret")); !os.IsNotExist(err) {
+		t.Errorf("secret must not be generated in the data directory, stat err = %v", err)
+	}
+}
+
+func TestServerSecretFileDirectoryRejected(t *testing.T) {
+	// Docker creates an empty directory when a bind-mounted host file is missing.
+	secretDir := filepath.Join(t.TempDir(), "server_secret")
+	if err := os.Mkdir(secretDir, 0700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	_, err := server.New(server.Config{DataDir: testDataDir(t), ServerSecretFile: secretDir})
+	if err == nil {
+		t.Fatal("expected error when server secret file is a directory")
+	}
+	if !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("error = %q, expected message about a regular file", err)
+	}
+}
+
+func TestServerSecretFilePermissionsChecked(t *testing.T) {
+	secretFile := writeSecretFile(t, strings.Repeat("a", 64))
+	if err := os.Chmod(secretFile, 0644); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+
+	_, err := server.New(server.Config{DataDir: testDataDir(t), ServerSecretFile: secretFile})
+	if err == nil {
+		t.Fatal("expected error for world-readable server secret file")
+	}
+	if !strings.Contains(err.Error(), "must not be group- or world-readable") {
+		t.Errorf("error = %q, expected message about permissions", err)
+	}
+}
+
+func TestServerSecretFileShortSecretRejected(t *testing.T) {
+	secretFile := writeSecretFile(t, strings.Repeat("a", 63)+"\n")
+
+	_, err := server.New(server.Config{DataDir: testDataDir(t), ServerSecretFile: secretFile})
+	if err == nil {
+		t.Fatal("expected error for 63-character server secret file")
+	}
+	if !strings.Contains(err.Error(), "at least 64") {
+		t.Errorf("error = %q, expected message about minimum 64 characters", err)
+	}
+}
+
+func TestServerSecretFileSeparateFromDataDirDoesNotWarn(t *testing.T) {
+	logs := captureLog(t)
+	secretFile := writeSecretFile(t, strings.Repeat("a", 64))
+
+	if _, err := server.New(server.Config{DataDir: testDataDir(t), ServerSecretFile: secretFile}); err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	if strings.Contains(logs.String(), "WARNING") {
+		t.Errorf("expected no warnings, got: %q", logs.String())
+	}
+}
+
+func TestServerSecretFileWithLeftoverDataDirSecretWarns(t *testing.T) {
+	logs := captureLog(t)
+	dataDir := testDataDir(t)
+	leftover := filepath.Join(dataDir, "server_secret")
+	if err := os.WriteFile(leftover, []byte(strings.Repeat("b", 64)), 0600); err != nil {
+		t.Fatalf("write leftover secret: %v", err)
+	}
+	secretFile := writeSecretFile(t, strings.Repeat("a", 64))
+
+	if _, err := server.New(server.Config{DataDir: dataDir, ServerSecretFile: secretFile}); err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	want := "WARNING: unused server secret " + leftover
+	if !strings.Contains(logs.String(), want) {
+		t.Errorf("log = %q, expected %q", logs.String(), want)
+	}
+}
+
+func TestServerSecretFileInsideDataDirWarns(t *testing.T) {
+	logs := captureLog(t)
+	dataDir := testDataDir(t)
+	secretFile := filepath.Join(dataDir, "my_secret")
+	if err := os.WriteFile(secretFile, []byte(strings.Repeat("a", 64)), 0600); err != nil {
+		t.Fatalf("write secret file: %v", err)
+	}
+
+	if _, err := server.New(server.Config{DataDir: dataDir, ServerSecretFile: secretFile}); err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	want := "WARNING: server secret " + secretFile + " is stored inside the data directory"
+	if !strings.Contains(logs.String(), want) {
+		t.Errorf("log = %q, expected %q", logs.String(), want)
+	}
+}
+
+func TestDataDirServerSecretWarnsAboutCoLocation(t *testing.T) {
+	logs := captureLog(t)
+	dataDir := testDataDir(t)
+
+	if _, err := server.New(server.Config{DataDir: dataDir}); err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	want := "WARNING: server secret " + filepath.Join(dataDir, "server_secret") + " is stored inside the data directory"
+	if !strings.Contains(logs.String(), want) {
+		t.Errorf("log = %q, expected %q", logs.String(), want)
 	}
 }

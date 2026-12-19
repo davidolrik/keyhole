@@ -106,6 +106,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		DataDir:                 cfg.DataDir,
 		Admins:                  cfg.Admins,
 		ServerSecret:            serverSecret,
+		ServerSecretFile:        cfg.ServerSecretFile,
 		Version:                 Version,
 		InviteCodeTTL:           inviteCodeTTL,
 		ConsumedInviteRetention: consumedInviteRetention,

@@ -313,3 +313,42 @@ func TestParseAdmins(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadFile_ServerSecretFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "keyhole.hcl")
+	content := `server_secret_file = "/run/secrets/server_secret"`
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadFile(path)
+	if err != nil {
+		t.Fatalf("LoadFile: %v", err)
+	}
+	if cfg.ServerSecretFile != "/run/secrets/server_secret" {
+		t.Errorf("ServerSecretFile = %q, want %q", cfg.ServerSecretFile, "/run/secrets/server_secret")
+	}
+}
+
+func TestLoadEnv_ServerSecretFile(t *testing.T) {
+	t.Setenv("KEYHOLE_SERVER_SECRET_FILE", "/run/secrets/server_secret")
+
+	cfg := LoadEnv()
+	if cfg.ServerSecretFile != "/run/secrets/server_secret" {
+		t.Errorf("ServerSecretFile = %q, want %q", cfg.ServerSecretFile, "/run/secrets/server_secret")
+	}
+}
+
+func TestMerge_ServerSecretFile(t *testing.T) {
+	defaults := Config{}
+	file := Config{ServerSecretFile: "/from/file"}
+	env := Config{ServerSecretFile: "/from/env"}
+	cli := Config{}
+
+	got := Merge(defaults, file, env, cli)
+
+	if got.ServerSecretFile != "/from/env" {
+		t.Errorf("ServerSecretFile = %q, want %q (env override)", got.ServerSecretFile, "/from/env")
+	}
+}

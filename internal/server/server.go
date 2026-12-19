@@ -52,7 +52,8 @@ type Config struct {
 	Listen                  string
 	DataDir                 string
 	Admins                  []string
-	ServerSecret            []byte // alphanumeric; if empty, loaded from {DataDir}/server_secret
+	ServerSecret            []byte // alphanumeric; if empty, loaded from ServerSecretFile or {DataDir}/server_secret
+	ServerSecretFile        string // path to a file holding the server secret; never generated, must exist when set
 	Version                 string
 	ConnRateLimit           int           // max auth attempts per minute per IP; 0 = default (10)
 	ReadLineTimeout         time.Duration // timeout for reading a line of input; 0 = default (60s)
@@ -89,7 +90,7 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("host key: %w", err)
 	}
 
-	serverSecret, err := resolveServerSecret(cfg.ServerSecret, filepath.Join(cfg.DataDir, "server_secret"))
+	serverSecret, err := resolveServerSecret(cfg.ServerSecret, cfg.ServerSecretFile, cfg.DataDir)
 	if err != nil {
 		return nil, fmt.Errorf("server secret: %w", err)
 	}
@@ -459,10 +460,20 @@ func loadOrGenerateHostKey(path string) (gossh.Signer, error) {
 
 const minServerSecretLength = 64
 
-// resolveServerSecret returns the server secret from the config value if provided,
-// otherwise falls back to loading or generating from a file.
-func resolveServerSecret(configValue []byte, path string) ([]byte, error) {
+// resolveServerSecret returns the server secret from the first configured source:
+// the config value, the secret file, or {dataDir}/server_secret.
+//
+// The config value and the secret file are mutually exclusive. A configured
+// secret file must already exist; only {dataDir}/server_secret is generated
+// when absent, so a mistyped path can never mint a new secret.
+func resolveServerSecret(configValue []byte, secretFile, dataDir string) ([]byte, error) {
+	dataDirSecret := filepath.Join(dataDir, "server_secret")
+
 	if len(configValue) != 0 {
+		if secretFile != "" {
+			crypto.Zeroize(configValue)
+			return nil, errors.New("both server_secret and server_secret_file are set; use only one")
+		}
 		secret := make([]byte, len(configValue))
 		copy(secret, configValue)
 		crypto.Zeroize(configValue)
@@ -471,13 +482,52 @@ func resolveServerSecret(configValue []byte, path string) ([]byte, error) {
 		}
 		return secret, nil
 	}
-	return loadOrGenerateServerSecret(path)
+
+	if secretFile == "" {
+		warnSecretInsideDataDir(dataDirSecret)
+		return loadOrGenerateServerSecret(dataDirSecret)
+	}
+
+	if _, err := os.Stat(secretFile); err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("server secret file %s does not exist; it is never generated — create it with at least %d alphanumeric characters and chmod 600", secretFile, minServerSecretLength)
+		}
+		return nil, err
+	}
+	if isInsideDir(secretFile, dataDir) {
+		warnSecretInsideDataDir(secretFile)
+	} else if _, err := os.Lstat(dataDirSecret); err == nil {
+		log.Printf("WARNING: unused server secret %s is still stored inside the data directory; delete it so a copy of the data directory does not include the secret", dataDirSecret)
+	}
+	return loadServerSecret(secretFile)
+}
+
+// warnSecretInsideDataDir logs that anyone who obtains a copy of the data
+// directory also obtains the server secret stored at path.
+func warnSecretInsideDataDir(path string) {
+	log.Printf("WARNING: server secret %s is stored inside the data directory; a copy of the data directory includes the secret — set server_secret_file (KEYHOLE_SERVER_SECRET_FILE) to a location stored and backed up separately", path)
+}
+
+// isInsideDir reports whether path is located inside dir.
+func isInsideDir(path, dir string) bool {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absDir, absPath)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // loadOrGenerateServerSecret loads the server secret from path, generating one if absent.
 func loadOrGenerateServerSecret(path string) ([]byte, error) {
-	info, err := os.Stat(path)
-	if err != nil {
+	if _, err := os.Stat(path); err != nil {
 		if !os.IsNotExist(err) {
 			return nil, err
 		}
@@ -490,6 +540,18 @@ func loadOrGenerateServerSecret(path string) ([]byte, error) {
 			return nil, fmt.Errorf("write server secret: %w", err)
 		}
 		return []byte(secret), nil
+	}
+	return loadServerSecret(path)
+}
+
+// loadServerSecret loads the server secret from the existing file at path.
+func loadServerSecret(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("server secret file %s is not a regular file", path)
 	}
 
 	mode := info.Mode().Perm()

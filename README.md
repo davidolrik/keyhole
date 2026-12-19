@@ -113,11 +113,12 @@ Configuration is resolved in precedence order: **defaults < config file < enviro
 
 ### Environment variables
 
-| Variable           | Description                             |
-| ------------------ | --------------------------------------- |
-| `KEYHOLE_LISTEN`   | Address to listen on                    |
-| `KEYHOLE_DATA_DIR` | Data directory                          |
-| `KEYHOLE_ADMINS`   | Comma-separated list of admin usernames |
+| Variable                     | Description                                    |
+| ---------------------------- | ---------------------------------------------- |
+| `KEYHOLE_LISTEN`             | Address to listen on                           |
+| `KEYHOLE_DATA_DIR`           | Data directory                                 |
+| `KEYHOLE_ADMINS`             | Comma-separated list of admin usernames        |
+| `KEYHOLE_SERVER_SECRET_FILE` | Path to a file holding the server secret       |
 
 > **Deprecated:** `KEYHOLE_SERVER_SECRET` is deprecated and will be removed in a future release. Environment variables are visible through `/proc`, `ps`, and are inherited by child processes. Use `server_secret` in your HCL config file or let keyhole auto-generate it.
 
@@ -131,6 +132,8 @@ data_dir      = "/var/lib/keyhole"
 admins        = ["alice", "bob"]
 server_secret = "your-alphanumeric-secret"  # minimum 64 characters
 ```
+
+Instead of `server_secret`, set `server_secret_file` (or `KEYHOLE_SERVER_SECRET_FILE`) to the path of a file holding only the secret. Setting both is an error. The file must already exist with `0600` permissions and at least 64 characters — keyhole never generates it. Use this to keep the secret outside the data directory, so a copy of the data directory (a backup, snapshot or stolen volume) does not include it.
 
 ### Bootstrap the first admin
 
@@ -384,6 +387,8 @@ The log is append-only and survives server restarts.
 - **Vault key wrapping.** Vault keys are individually wrapped per member using their SSH agent signature, so revoking a member does not require re-encrypting all vault secrets.
 - **Revocation vs. rotation.** `vault revoke` removes access immediately; `vault rotate` additionally re-encrypts the vault under a fresh key, so a revoked member who saved the old key cannot decrypt ciphertexts they obtain later (e.g. from a leaked backup).
 - **Two-phase vault invite.** Invite tokens wrap the vault key with a temporary HKDF-derived key; on accept, the vault key is re-wrapped with the member's agent key. Vault invites expire after 72 hours.
+- **Quantum computers.** The SSH transport prefers the hybrid post-quantum key exchange `mlkem768x25519-sha256` (OpenSSH 9.9+), and the symmetric encryption is unaffected. But encryption keys are derived from Ed25519 signatures, so an attacker with a copy of the data directory, the server secret and a future quantum computer could decrypt every secret. Keeping the server secret out of the data directory is the mitigation.
+- **Server secret separation.** By default the server secret is generated inside the data directory, so anyone who copies the data directory also gets the secret. Set `server_secret_file` to keep it on separate storage; keyhole logs a warning at startup while the secret lives inside the data directory.
 - **Server secret backup.** Store `server_secret` somewhere safe and separate from the data directory. Without it, every stored secret is permanently inaccessible. The server secret must be at least 64 characters; the server will refuse to start with a shorter value.
 
 ## Requirements

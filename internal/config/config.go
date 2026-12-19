@@ -17,6 +17,7 @@ type Config struct {
 	DataDir                 string   `hcl:"data_dir,optional"`                  // root data directory
 	Admins                  []string `hcl:"admins,optional"`                    // usernames allowed to run admin commands
 	ServerSecret            string   `hcl:"server_secret,optional"`             // alphanumeric server secret
+	ServerSecretFile        string   `hcl:"server_secret_file,optional"`        // path to a file holding the server secret
 	InviteCodeTTL           string   `hcl:"invite_code_ttl,optional"`           // how long invite codes are valid (e.g. "72h")
 	ConsumedInviteRetention string   `hcl:"consumed_invite_retention,optional"` // how long to keep consumed invites (e.g. "720h")
 }
@@ -69,6 +70,7 @@ func LoadEnv() Config {
 		os.Unsetenv("KEYHOLE_SERVER_SECRET")
 		log.Printf("WARNING: server secret loaded from KEYHOLE_SERVER_SECRET environment variable; prefer using a config file or server_secret file with 0600 permissions")
 	}
+	cfg.ServerSecretFile = os.Getenv("KEYHOLE_SERVER_SECRET_FILE")
 	cfg.InviteCodeTTL = os.Getenv("KEYHOLE_INVITE_CODE_TTL")
 	cfg.ConsumedInviteRetention = os.Getenv("KEYHOLE_CONSUMED_INVITE_RETENTION")
 	if admins := os.Getenv("KEYHOLE_ADMINS"); admins != "" {
@@ -90,6 +92,9 @@ func Merge(configs ...Config) Config {
 		}
 		if c.ServerSecret != "" {
 			result.ServerSecret = c.ServerSecret
+		}
+		if c.ServerSecretFile != "" {
+			result.ServerSecretFile = c.ServerSecretFile
 		}
 		if c.Admins != nil {
 			result.Admins = c.Admins
