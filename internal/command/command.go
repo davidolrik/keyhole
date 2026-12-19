@@ -13,7 +13,7 @@ import (
 type Op int
 
 const (
-	OpGet      Op = iota
+	OpGet Op = iota
 	OpSet
 	OpList
 	OpInvite
@@ -79,14 +79,14 @@ func (op Op) String() string {
 
 // Command represents a parsed user command.
 type Command struct {
-	Op         Op
-	Path       string // for get/set/list/move (source path for move)
-	Vault      string // vault name from colon syntax (empty = personal vault)
-	InviteCode string // for register and vault accept
-	TargetUser string // for vault invite/promote
-	TargetPath string // for move: destination path
+	Op          Op
+	Path        string // for get/set/list/move (source path for move)
+	Vault       string // vault name from colon syntax (empty = personal vault)
+	InviteCode  string // for register and vault accept
+	TargetUser  string // for vault invite/promote
+	TargetPath  string // for move: destination path
 	TargetVault string // for move: destination vault
-	GlobMatch  bool   // true when list/ls argument ended with *; Path is a literal prefix
+	GlobMatch   bool   // true when list/ls argument ended with *; Path is a literal prefix
 }
 
 // Parse parses an SSH command argv slice into a Command.
@@ -203,9 +203,9 @@ func parseListArg(arg string) (Command, error) {
 	remainder := arg
 
 	// Check for vault prefix (colon syntax)
-	if idx := strings.Index(arg, ":"); idx >= 0 {
-		vault = arg[:idx]
-		remainder = arg[idx+1:]
+	if before, after, ok := strings.Cut(arg, ":"); ok {
+		vault = before
+		remainder = after
 		if vault == "personal" {
 			vault = ""
 		}
@@ -222,8 +222,8 @@ func parseListArg(arg string) (Command, error) {
 	}
 
 	// Check for glob
-	if strings.HasSuffix(remainder, "*") {
-		prefix, err := sanitizeGlobPrefix(strings.TrimSuffix(remainder, "*"))
+	if before, ok := strings.CutSuffix(remainder, "*"); ok {
+		prefix, err := sanitizeGlobPrefix(before)
 		if err != nil {
 			return Command{}, err
 		}
@@ -427,7 +427,7 @@ func sanitizeGlobPrefix(p string) (string, error) {
 	if path.IsAbs(p) {
 		return "", fmt.Errorf("path must be relative")
 	}
-	for _, component := range strings.Split(p, "/") {
+	for component := range strings.SplitSeq(p, "/") {
 		if component == ".." || component == "." {
 			return "", fmt.Errorf("path component %q is not allowed", component)
 		}
@@ -466,7 +466,7 @@ func sanitizePath(p string) (string, error) {
 		return "", fmt.Errorf("path %q is not allowed", p)
 	}
 	// Reject any component starting with '.'
-	for _, component := range strings.Split(cleaned, "/") {
+	for component := range strings.SplitSeq(cleaned, "/") {
 		if strings.HasPrefix(component, ".") {
 			return "", fmt.Errorf("path component %q is not allowed (starts with '.')", component)
 		}

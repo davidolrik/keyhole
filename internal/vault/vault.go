@@ -56,7 +56,7 @@ type Manager struct {
 
 	// vaultMu provides per-vault mutual exclusion for read-modify-write
 	// operations on members.json, preventing TOCTOU race conditions.
-	vaultMu   sync.Mutex
+	vaultMu    sync.Mutex
 	vaultLocks map[string]*sync.Mutex
 }
 

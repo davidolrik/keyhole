@@ -11,8 +11,8 @@ import (
 	"syscall"
 )
 
-const maxMetadataSize = 1024 * 1024  // 1MB limit for metadata files
-const maxWrappedKeySize = 64 * 1024  // 64KB limit for wrapped key files
+const maxMetadataSize = 1024 * 1024 // 1MB limit for metadata files
+const maxWrappedKeySize = 64 * 1024 // 64KB limit for wrapped key files
 
 // Vault storage layout:
 //   {dataDir}/vaults/{vaultname}/meta.json

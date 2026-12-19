@@ -9,7 +9,7 @@ import (
 func TestRateLimiterAllowsUpToLimit(t *testing.T) {
 	rl := newRateLimiter(5, time.Minute)
 
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		if !rl.allow("1.2.3.4") {
 			t.Fatalf("request %d should be allowed", i+1)
 		}
@@ -19,7 +19,7 @@ func TestRateLimiterAllowsUpToLimit(t *testing.T) {
 func TestRateLimiterBlocksAfterLimit(t *testing.T) {
 	rl := newRateLimiter(3, time.Minute)
 
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		rl.allow("1.2.3.4")
 	}
 
@@ -64,7 +64,7 @@ func TestRateLimiterSlidingWindowPreventsEdgeBurst(t *testing.T) {
 	rl := newRateLimiter(4, 100*time.Millisecond)
 
 	// Use 3 of 4 allowed requests
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if !rl.allow("1.2.3.4") {
 			t.Fatalf("request %d should be allowed", i+1)
 		}
@@ -83,7 +83,7 @@ func TestRateLimiterSlidingWindowPreventsEdgeBurst(t *testing.T) {
 	time.Sleep(55 * time.Millisecond)
 
 	allowed := 0
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		if rl.allow("1.2.3.4") {
 			allowed++
 		}
@@ -97,7 +97,7 @@ func TestRateLimiterSweepsExpiredEntries(t *testing.T) {
 	rl := newRateLimiter(2, 50*time.Millisecond)
 
 	// Generate entries from many IPs
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		rl.allow(fmt.Sprintf("10.0.0.%d", i))
 	}
 

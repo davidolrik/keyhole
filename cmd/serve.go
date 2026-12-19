@@ -22,9 +22,9 @@ var serveCmd = &cobra.Command{
 }
 
 var (
-	flagListen       string
-	flagDataDir      string
-	flagAdmins       string
+	flagListen     string
+	flagDataDir    string
+	flagAdmins     string
 	flagConfigPath string
 )
 
@@ -32,7 +32,7 @@ func init() {
 	serveCmd.Flags().StringVarP(&flagListen, "listen", "L", "", "Address to listen on")
 	serveCmd.Flags().StringVarP(&flagDataDir, "data", "D", "", "Data directory")
 	serveCmd.Flags().StringVar(&flagAdmins, "admin", "", "Comma-separated list of admin usernames")
-serveCmd.Flags().StringVarP(&flagConfigPath, "config", "C", "", "Path to HCL config file")
+	serveCmd.Flags().StringVarP(&flagConfigPath, "config", "C", "", "Path to HCL config file")
 	rootCmd.AddCommand(serveCmd)
 }
 
@@ -69,9 +69,9 @@ func runServe(cmd *cobra.Command, args []string) error {
 
 	// Build CLI config from flags
 	cliCfg := config.Config{
-		Listen:       flagListen,
-		DataDir:      flagDataDir,
-		Admins:       config.ParseAdmins(flagAdmins),
+		Listen:  flagListen,
+		DataDir: flagDataDir,
+		Admins:  config.ParseAdmins(flagAdmins),
 	}
 
 	// Merge: defaults < file < env < cli

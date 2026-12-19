@@ -151,13 +151,13 @@ func TestLogIsConcurrentlySafe(t *testing.T) {
 	lg, _ := audit.NewLogger(dir)
 
 	done := make(chan struct{})
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		go func(i int) {
 			lg.Connect("alice", "1.2.3.4:1234", "SHA256:abc")
 			done <- struct{}{}
 		}(i)
 	}
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		<-done
 	}
 
@@ -222,7 +222,7 @@ func TestLogRotationOnStartup(t *testing.T) {
 	for i := range chunk {
 		chunk[i] = 'x'
 	}
-	for i := 0; i < 11; i++ {
+	for range 11 {
 		if _, err := f.Write(chunk); err != nil {
 			t.Fatal(err)
 		}
@@ -267,7 +267,7 @@ func TestLogRotationErrorReturned(t *testing.T) {
 		t.Fatal(err)
 	}
 	chunk := make([]byte, 1024*1024)
-	for i := 0; i < 11; i++ {
+	for range 11 {
 		if _, err := f.Write(chunk); err != nil {
 			t.Fatal(err)
 		}

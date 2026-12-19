@@ -303,7 +303,7 @@ func (h *Handler) handleVaultDelete(sess ssh.Session, username string, pubKey go
 		return fmt.Errorf("read secret: %w", err)
 	}
 
-	plaintext, err := crypto.DecryptVaultSecret(vaultKey,path, h.serverSecret, ciphertext, func(upgraded []byte) error {
+	plaintext, err := crypto.DecryptVaultSecret(vaultKey, path, h.serverSecret, ciphertext, func(upgraded []byte) error {
 		return h.fileStore.WriteVaultSecret(vaultName, path, upgraded)
 	})
 	if err != nil {
@@ -355,7 +355,7 @@ func (h *Handler) handleVaultGet(sess ssh.Session, username string, pubKey gossh
 		return fmt.Errorf("read secret: %w", err)
 	}
 
-	plaintext, err := crypto.DecryptVaultSecret(vaultKey,path, h.serverSecret, ciphertext, func(upgraded []byte) error {
+	plaintext, err := crypto.DecryptVaultSecret(vaultKey, path, h.serverSecret, ciphertext, func(upgraded []byte) error {
 		return h.fileStore.WriteVaultSecret(vaultName, path, upgraded)
 	})
 	if err != nil {
@@ -1100,8 +1100,8 @@ func requireAgent(sess ssh.Session) (agent.ExtendedAgent, func(), error) {
 	// Closing the listener removes the socket but leaves the directory behind.
 	agentDir := filepath.Dir(l.Addr().String())
 	cleanup := func() {
-		conn.Close()          // closing conn causes io.Copy loops in ForwardAgentConnections to exit
-		l.Close()             // causes l.Accept() to return, stopping the ForwardAgentConnections goroutine
+		conn.Close()           // closing conn causes io.Copy loops in ForwardAgentConnections to exit
+		l.Close()              // causes l.Accept() to return, stopping the ForwardAgentConnections goroutine
 		os.RemoveAll(agentDir) // remove the temp directory left behind by NewAgentListener
 	}
 	return agent.NewClient(conn), cleanup, nil
@@ -1142,7 +1142,7 @@ func supportsColor(sess ssh.Session) bool {
 // promptSecret prompts for a secret with echo concealment and requires confirmation.
 // Requires a PTY (call only when isTerminal is true).
 func promptSecret(sess ssh.Session, timeout time.Duration) ([]byte, error) {
-	for attempt := 0; attempt < maxSetAttempts; attempt++ {
+	for range maxSetAttempts {
 		// \x1b[8m = ANSI "conceal" mode: text is invisible on screen (best-effort echo suppression)
 		fmt.Fprint(sess, "Enter secret: \x1b[8m")
 		first, err := readLine(sess, timeout)

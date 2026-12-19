@@ -993,7 +993,7 @@ func TestVaultDemote(t *testing.T) {
 		t.Fatalf("vault members: %v", err)
 	}
 	// Bob should appear as member, not admin
-	for _, line := range strings.Split(membersOut, "\n") {
+	for line := range strings.SplitSeq(membersOut, "\n") {
 		if strings.Contains(line, "bob") && strings.Contains(line, "admin") {
 			t.Errorf("bob should be member, not admin: %q", membersOut)
 		}
@@ -1660,7 +1660,7 @@ func TestConnectionRateLimit(t *testing.T) {
 	addr := ln.Addr().String()
 
 	var rejected bool
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		_, err := sshRun(t, addr, alice.cfg, alice.ag, "help")
 		if err != nil {
 			rejected = true
@@ -2348,7 +2348,7 @@ func TestDeleteNotInList(t *testing.T) {
 // formatted as "  user (role): token".
 func rotateToken(t *testing.T, out, user string) string {
 	t.Helper()
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, user+" (") {
 			_, token, ok := strings.Cut(trimmed, "): ")

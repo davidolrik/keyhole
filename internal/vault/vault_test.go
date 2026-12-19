@@ -420,13 +420,13 @@ func TestValidateVaultName(t *testing.T) {
 		{"has:colon", true},
 		{"has\\back", true},
 		{"", true},
-		{"esc\x1b[2Jname", true},   // ANSI escape (terminal injection)
-		{"new\nline", true},        // C0 control character
-		{"tab\there", true},        // C0 control character
-		{"del\x7fchar", true},      // DEL
-		{"csi\u009bname", true},   // C1 control character
-		{"bad\xffutf8", true},      // invalid UTF-8
-		{"æbleflæsk", false},       // non-ASCII letters are fine
+		{"esc\x1b[2Jname", true}, // ANSI escape (terminal injection)
+		{"new\nline", true},      // C0 control character
+		{"tab\there", true},      // C0 control character
+		{"del\x7fchar", true},    // DEL
+		{"csi\u009bname", true},  // C1 control character
+		{"bad\xffutf8", true},    // invalid UTF-8
+		{"æbleflæsk", false},     // non-ASCII letters are fine
 	}
 	for _, tt := range tests {
 		err := mgr.Create(tt.name, "alice", ag, pubKey)
@@ -619,7 +619,7 @@ func TestConcurrentPromoteDemote(t *testing.T) {
 	// Create 10 members
 	agents := make([]agent.ExtendedAgent, 10)
 	pubs := make([]ssh.PublicKey, 10)
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		agents[i], pubs[i] = newTestAgent(t)
 		name := fmt.Sprintf("user%d", i)
 		token, err := mgr.Invite("tv", "alice", name, aliceAg, alicePub)
@@ -633,7 +633,7 @@ func TestConcurrentPromoteDemote(t *testing.T) {
 
 	// Concurrently promote all 10 members
 	var wg sync.WaitGroup
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -648,7 +648,7 @@ func TestConcurrentPromoteDemote(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Members: %v", err)
 	}
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		name := fmt.Sprintf("user%d", i)
 		if members[name] != vault.RoleAdmin {
 			t.Errorf("%s role = %q, want admin", name, members[name])
